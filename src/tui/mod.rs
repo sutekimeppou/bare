@@ -1,0 +1,1771 @@
+mod composer;
+mod markdown;
+mod status;
+mod timeline;
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::io::{stdin, stdout};
+use std::ops::Range;
+use std::os::fd::AsFd as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use crossterm::{execute, queue};
+use futures_util::StreamExt as _;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Line, Text};
+use ratatui::widgets::{Block, Clear, Paragraph};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use self::composer::Composer;
+use self::status::Status;
+use self::timeline::{Row, Timeline, ToolToggle, clean, decoration};
+use crate::agent::{self, Command, Outcome, Steering};
+use crate::attachments::{self, Image, Prompt};
+use crate::commands::{Builtin, CommandItem, menu_items};
+use crate::openai::{Model, ReasoningLevel};
+use crate::session::{Entry, SavedChat, Session, SessionInfo, SessionUsage};
+
+const HIGHLIGHT_BACKGROUND: Color = Color::Rgb(38, 37, 39);
+const DOUBLE_ESCAPE: Duration = Duration::from_millis(500);
+
+pub async fn run(mut view: View, events: UnboundedReceiver<agent::Event>) -> Result<()> {
+    let mut terminal = ratatui::try_init()?;
+    let result = async {
+        execute!(
+            stdout(),
+            EnableBracketedPaste,
+            EnableMouseCapture,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+        view.run(&mut terminal, events).await
+    }
+    .await;
+
+    view.stop();
+    if terminal_disconnected().unwrap_or(false) {
+        return Ok(());
+    }
+
+    let disable = execute!(
+        stdout(),
+        PopKeyboardEnhancementFlags,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    );
+    let restore = ratatui::try_restore();
+    let clear = Status::Clear.write_to(&mut stdout());
+    result?;
+    disable?;
+    restore?;
+    clear?;
+    Ok(())
+}
+
+fn terminal_disconnected() -> Result<bool> {
+    let stdin = stdin();
+    let stdout = stdout();
+    let disconnected = PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL;
+    let mut terminal = [
+        PollFd::new(stdin.as_fd(), disconnected),
+        PollFd::new(stdout.as_fd(), disconnected),
+    ];
+    match poll(&mut terminal, PollTimeout::ZERO) {
+        Ok(_) => Ok(terminal.iter().any(|fd| {
+            fd.revents()
+                .is_some_and(|events| events.intersects(disconnected))
+        })),
+        Err(nix::errno::Errno::EINTR) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+struct Drag {
+    origin: Range<usize>,
+    end: Range<usize>,
+    position: (usize, usize),
+    moved: bool,
+}
+
+impl Drag {
+    fn range(&self) -> Option<Range<usize>> {
+        self.moved
+            .then(|| self.origin.start.min(self.end.start)..self.origin.end.max(self.end.end))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Overlay {
+    Help,
+    Session,
+    History(usize),
+}
+
+#[derive(Clone)]
+struct Completion<'a> {
+    label: String,
+    description: &'a str,
+    size: Option<u64>,
+    text: String,
+    accepts_arguments: bool,
+}
+
+type ChatScan = (Vec<SavedChat>, usize);
+
+#[derive(Clone, Copy, Default)]
+struct ChatPosition {
+    entry: usize,
+    rows: usize,
+    copied: usize,
+}
+
+impl ChatPosition {
+    fn at_end(entry: usize, timeline: &Timeline) -> Self {
+        Self {
+            entry,
+            rows: timeline.rows.len(),
+            copied: timeline.copied.len(),
+        }
+    }
+
+    fn truncate(self, timeline: &mut Timeline) {
+        timeline.rows.truncate(self.rows);
+        timeline.copied.truncate(self.copied);
+    }
+}
+
+pub struct View {
+    info: SessionInfo,
+    root: PathBuf,
+    effort: Option<String>,
+    models: Vec<Model>,
+    model_pending: bool,
+    resuming: bool,
+    saved_chats: Option<Vec<SavedChat>>,
+    resume_results: Vec<Completion<'static>>,
+    saved_chats_load: Option<JoinHandle<Result<ChatScan>>>,
+    pending_efforts: VecDeque<String>,
+    history: Vec<Entry>,
+    prompt_entries: Vec<usize>,
+    draft: String,
+    composer: Composer,
+    recalled: Option<usize>,
+    recall_load: Option<JoinHandle<Vec<Image>>>,
+    unsent: Option<Prompt>,
+    status: Status,
+    flash: Option<String>,
+    cancel: Option<CancellationToken>,
+    steering: Steering,
+    commands: UnboundedSender<Command>,
+    usage: SessionUsage,
+    overlay: Option<Overlay>,
+    last_escape: Option<Instant>,
+    command_items: Vec<CommandItem>,
+    command_index: usize,
+    command_menu_hidden: bool,
+    clipboard: Option<arboard::Clipboard>,
+    drag: Option<Drag>,
+    selecting: bool,
+    pressed_tool: Option<(usize, usize, ToolToggle)>,
+    expanded_tools: HashSet<ToolToggle>,
+    timeline: Timeline,
+    dirty_chat: bool,
+    dirty_draft: bool,
+    draft_start: ChatPosition,
+    tool_groups: Vec<ChatPosition>,
+    relayout_from: Option<ChatPosition>,
+    chat: Rect,
+    top: Option<usize>,
+    scroll: usize,
+    max_scroll: usize,
+    page: usize,
+}
+
+impl View {
+    pub fn new(
+        info: SessionInfo,
+        root: PathBuf,
+        history: Vec<Entry>,
+        effort: Option<String>,
+        usage: SessionUsage,
+        models: Vec<Model>,
+        commands: UnboundedSender<Command>,
+    ) -> Self {
+        let prompt_entries = prompt_entries(&history);
+        Self {
+            info,
+            root,
+            effort,
+            models,
+            model_pending: false,
+            resuming: false,
+            saved_chats: None,
+            resume_results: Vec::new(),
+            saved_chats_load: None,
+            pending_efforts: VecDeque::new(),
+            history,
+            prompt_entries,
+            usage,
+            commands,
+            draft: String::new(),
+            composer: Composer::default(),
+            recalled: None,
+            recall_load: None,
+            unsent: None,
+            status: Status::Idle,
+            flash: None,
+            cancel: None,
+            steering: Steering::default(),
+            overlay: None,
+            last_escape: None,
+            command_items: menu_items(Vec::new()),
+            command_index: 0,
+            command_menu_hidden: false,
+            clipboard: None,
+            drag: None,
+            selecting: false,
+            pressed_tool: None,
+            expanded_tools: HashSet::new(),
+            timeline: Timeline::default(),
+            dirty_chat: true,
+            dirty_draft: false,
+            draft_start: ChatPosition::default(),
+            tool_groups: Vec::new(),
+            relayout_from: None,
+            chat: Rect::default(),
+            top: None,
+            scroll: 0,
+            max_scroll: 0,
+            page: 1,
+        }
+    }
+
+    async fn run(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+        mut events: UnboundedReceiver<agent::Event>,
+    ) -> Result<()> {
+        let mut input = EventStream::new();
+        let mut hangup = signal(SignalKind::hangup())?;
+        let mut terminal_check = tokio::time::interval(Duration::from_millis(250));
+        terminal_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut redraw = tokio::time::interval(Duration::from_millis(33));
+        redraw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut dirty = true;
+        let mut reported = None;
+
+        loop {
+            if reported != Some(self.status) {
+                self.status.write_to(terminal.backend_mut())?;
+                reported = Some(self.status);
+            }
+            tokio::select! {
+                _ = hangup.recv() => return Ok(()),
+                _ = terminal_check.tick() => {
+                    // A pane can disappear without delivering SIGHUP or a Crossterm event.
+                    if terminal_disconnected()? {
+                        return Ok(());
+                    }
+                }
+                event = input.next() => {
+                    let Some(event) = event else { return Ok(()) };
+                    let event = event?;
+                    let immediate = match &event {
+                        Event::Key(key) => key.kind != KeyEventKind::Release,
+                        Event::Paste(_) | Event::Resize(_, _) => true,
+                        _ => false,
+                    };
+                    if !self.on_input(event)? { return Ok(()); }
+                    if immediate {
+                        self.draw_frame(terminal)?;
+                        dirty = false;
+                    } else {
+                        dirty = true;
+                    }
+                }
+                event = events.recv() => {
+                    self.on_agent(event.context("The agent stopped unexpectedly")?)?;
+                    dirty = true;
+                }
+                result = async { self.saved_chats_load.as_mut().unwrap().await }, if self.saved_chats_load.is_some() => {
+                    self.saved_chats_load = None;
+                    if self.resume_argument().is_some() {
+                        self.finish_saved_chats(result.context("Saved chat scan stopped").and_then(|result| result));
+                        dirty = true;
+                    }
+                }
+                result = async { self.recall_load.as_mut().unwrap().await }, if self.recall_load.is_some() => {
+                    self.recall_load = None;
+                    match result {
+                        Ok(images) => self.composer.images = images,
+                        Err(_) => self.flash = Some("Could not load recalled attachments".into()),
+                    }
+                    if self.flash.as_deref() == Some("Loading recalled attachments…") {
+                        self.flash = None;
+                    }
+                    dirty = true;
+                }
+                _ = redraw.tick(), if dirty => {
+                    self.draw_frame(terminal)?;
+                    dirty = false;
+                }
+            }
+        }
+    }
+
+    fn draw_frame(&mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
+        queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+        let drawn = terminal.draw(|frame| self.draw(frame)).map(|_| ());
+        let finished = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+        drawn?;
+        finished?;
+        Ok(())
+    }
+
+    fn on_input(&mut self, event: Event) -> Result<bool> {
+        let before = self.command_prefix().map(str::to_owned);
+        let keep_running = match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key)?,
+            Event::Paste(text)
+                if self.overlay.is_none() && !self.resuming && self.recall_load.is_none() =>
+            {
+                self.paste_text(&text);
+                true
+            }
+            Event::Mouse(event) if self.overlay.is_none() && !self.resuming => {
+                self.mouse(event);
+                true
+            }
+            _ => true,
+        };
+        if self.command_prefix() != before.as_deref() {
+            self.command_index = 0;
+            self.command_menu_hidden = false;
+            self.refresh_resume_results();
+        }
+        if self.resume_argument().is_some() {
+            if self.saved_chats.is_none() && self.saved_chats_load.is_none() {
+                let root = self.root.clone();
+                self.saved_chats_load = Some(tokio::task::spawn_blocking(move || {
+                    Session::saved_chats(&root)
+                }));
+            }
+        } else {
+            self.saved_chats = None;
+            self.resume_results.clear();
+        }
+        Ok(keep_running)
+    }
+
+    fn finish_saved_chats(&mut self, result: Result<ChatScan>) {
+        let (chats, skipped) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.flash = Some(format!("Could not list saved chats: {error:#}"));
+                self.saved_chats = Some(Vec::new());
+                return;
+            }
+        };
+        if skipped != 0 {
+            self.flash = Some(format!("Skipped {skipped} unreadable saved chat(s)"));
+        } else if self.flash.is_none() && chats.iter().all(|chat| chat.info.id == self.info.id) {
+            self.flash = Some("No other saved chats".into());
+        }
+        self.saved_chats = Some(chats);
+        self.refresh_resume_results();
+    }
+
+    fn refresh_resume_results(&mut self) {
+        self.resume_results = self
+            .resume_argument()
+            .map_or_else(Vec::new, |argument| self.resume_matches(argument));
+    }
+
+    fn command_prefix(&self) -> Option<&str> {
+        let [line] = self.composer.input.lines() else {
+            return None;
+        };
+        if !line.starts_with('/') {
+            return None;
+        }
+        if let Some((name, argument)) = line.split_once(char::is_whitespace) {
+            return Builtin::from_input(name)
+                .filter(|command| {
+                    command.has_options() && !argument.trim_start().contains(char::is_whitespace)
+                })
+                .map(|_| line.as_str());
+        }
+        Some(line)
+    }
+
+    fn resume_argument(&self) -> Option<&str> {
+        let (name, argument) = self.command_prefix()?.split_once(char::is_whitespace)?;
+        (name == Builtin::Resume.name()).then(|| argument.trim_start())
+    }
+
+    fn resume_matches(&self, argument: &str) -> Vec<Completion<'static>> {
+        let exact = Uuid::parse_str(argument).ok();
+        let argument = argument.to_lowercase();
+        self.saved_chats
+            .iter()
+            .flatten()
+            .filter(|chat| chat.info.id != self.info.id)
+            .filter_map(|chat| {
+                let id = chat.info.id.to_string();
+                let cwd = chat.info.cwd.to_string_lossy();
+                let preview = chat.preview.as_deref().unwrap_or_default();
+                let matches = match exact {
+                    Some(exact) => exact == chat.info.id,
+                    None => {
+                        id.starts_with(&argument)
+                            || cwd.to_lowercase().contains(&argument)
+                            || preview.to_lowercase().contains(&argument)
+                    }
+                };
+                if !matches {
+                    return None;
+                }
+
+                let mut label = preview.to_owned();
+                label.retain(|ch| !ch.is_control());
+                if label.trim().is_empty() {
+                    label = format!("Untitled ({})", &id[..8]);
+                }
+
+                Some(Completion {
+                    label,
+                    description: "",
+                    size: Some(chat.journal_bytes),
+                    text: format!("/resume {id}"),
+                    accepts_arguments: false,
+                })
+            })
+            .collect()
+    }
+
+    fn current_model(&self) -> Option<&Model> {
+        self.models
+            .iter()
+            .find(|model| model.slug == self.info.model)
+    }
+
+    fn selected_effort(&self) -> &str {
+        self.pending_efforts
+            .back()
+            .map(String::as_str)
+            .or(self.effort.as_deref())
+            .unwrap_or("auto")
+    }
+
+    fn effort_options(&self) -> Vec<&str> {
+        let current = self.selected_effort();
+        let mut options = vec!["auto"];
+        let model = self.current_model();
+        match model.and_then(|model| model.supported_reasoning_levels.as_deref()) {
+            Some(levels) => options.extend(levels.iter().map(ReasoningLevel::effort)),
+            None => options.extend(["none", "minimal", "low", "medium", "high", "xhigh"]),
+        }
+        if !options.contains(&current) {
+            options.push(current);
+        }
+        options
+    }
+
+    fn command_matches(&self) -> Cow<'_, [Completion<'_>]> {
+        let Some(prefix) = self
+            .command_prefix()
+            .filter(|_| !self.command_menu_hidden && self.overlay.is_none())
+        else {
+            return Cow::Borrowed(&[]);
+        };
+
+        if let Some((name, argument)) = prefix.split_once(char::is_whitespace) {
+            let argument = argument.trim_start();
+            let mut options = match Builtin::from_input(name) {
+                Some(Builtin::Resume) => return Cow::Borrowed(&self.resume_results),
+                Some(Builtin::Model) => {
+                    let mut models = vec![(self.info.model.as_str(), "Current model")];
+                    models.extend(
+                        self.models
+                            .iter()
+                            .filter(|model| model.slug != self.info.model)
+                            .map(|model| (model.slug.as_str(), "Set model")),
+                    );
+                    models
+                }
+                Some(Builtin::Effort) => self
+                    .effort_options()
+                    .into_iter()
+                    .map(|effort| {
+                        let description = if effort == self.selected_effort() {
+                            "Current effort"
+                        } else if effort == "auto" {
+                            "Use model default"
+                        } else {
+                            "Set reasoning effort"
+                        };
+                        (effort, description)
+                    })
+                    .collect(),
+                _ => return Cow::Borrowed(&[]),
+            };
+            options.retain(|(value, _)| value.starts_with(argument));
+            options.sort_by_key(|(value, _)| *value != argument);
+            return Cow::Owned(
+                options
+                    .into_iter()
+                    .map(|(value, description)| Completion {
+                        label: value.to_owned(),
+                        description,
+                        size: None,
+                        text: format!("{name} {value}"),
+                        accepts_arguments: false,
+                    })
+                    .collect(),
+            );
+        }
+
+        Cow::Owned(
+            self.command_items
+                .iter()
+                .filter_map(|item| {
+                    let name = item.matching_name(prefix)?;
+                    Some(Completion {
+                        label: name.clone(),
+                        description: &item.description,
+                        size: None,
+                        text: name,
+                        accepts_arguments: item.accepts_arguments(),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn command_key(&mut self, key: KeyEvent) -> Result<bool> {
+        if !key.modifiers.is_empty()
+            || !matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter
+            )
+        {
+            return Ok(false);
+        }
+        let matches = self.command_matches();
+        let count = matches.len();
+        if count == 0 {
+            return Ok(false);
+        }
+        let selected = self.command_index.min(count - 1);
+
+        match key.code {
+            KeyCode::Esc => self.command_menu_hidden = true,
+            KeyCode::Up => self.command_index = (selected + count - 1) % count,
+            KeyCode::Down => self.command_index = (selected + 1) % count,
+            KeyCode::Tab | KeyCode::Enter => {
+                let completion = &matches[selected];
+                let opens_options =
+                    Builtin::from_input(&completion.text).is_some_and(Builtin::has_options);
+                let mut text = completion.text.clone();
+                if opens_options || (key.code == KeyCode::Tab && completion.accepts_arguments) {
+                    text.push(' ');
+                }
+                self.composer = Composer::from_prompt(Prompt {
+                    text,
+                    images: Vec::new(),
+                });
+                if key.code == KeyCode::Enter && !opens_options {
+                    self.submit()?;
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> Result<bool> {
+        if key.code == KeyCode::F(10) {
+            return Ok(false);
+        }
+        if self.resuming || (key.code == KeyCode::Esc && key.kind == KeyEventKind::Repeat) {
+            return Ok(true);
+        }
+
+        let last_escape = self.last_escape.take();
+        if self.overlay.is_some() {
+            self.overlay_key(key)?;
+            return Ok(true);
+        }
+
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            if last_escape.is_some_and(|pressed| pressed.elapsed() <= DOUBLE_ESCAPE) {
+                self.overlay = Some(Overlay::History(0));
+                return Ok(true);
+            }
+            self.last_escape = Some(Instant::now());
+        }
+
+        if self.recall_load.is_none() && self.command_key(key)? {
+            return Ok(true);
+        }
+
+        match (key.code, key.modifiers) {
+            (KeyCode::BackTab, KeyModifiers::NONE | KeyModifiers::SHIFT)
+            | (KeyCode::Tab, KeyModifiers::SHIFT) => self.cycle_effort()?,
+            (KeyCode::Esc, _) if self.drag.take().is_some() => self.selecting = false,
+            (KeyCode::Esc, _) => self.stop(),
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) if key.kind == KeyEventKind::Repeat => {}
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) if self.copy_selection() => {}
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) if self.composer.input.is_empty() => {
+                return Ok(false);
+            }
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                self.flash = None;
+                self.clear_composer();
+            }
+            (KeyCode::Char('v'), KeyModifiers::CONTROL) => self.paste_clipboard(),
+            (KeyCode::Char('j'), KeyModifiers::CONTROL) if self.recall_load.is_none() => {
+                self.composer.input.insert_newline();
+            }
+            (KeyCode::Enter, KeyModifiers::NONE) => self.submit()?,
+            (KeyCode::Enter, _) if self.recall_load.is_none() => {
+                self.composer.input.insert_newline();
+            }
+            (KeyCode::PageUp, _) => self.move_scroll(-(self.page as isize)),
+            (KeyCode::PageDown, _) => self.move_scroll(self.page as isize),
+            (KeyCode::End, KeyModifiers::CONTROL) => self.top = None,
+            (direction @ (KeyCode::Up | KeyCode::Down), KeyModifiers::NONE) => {
+                let up = direction == KeyCode::Up;
+                if self.recalled.is_some() || !self.composer.vertical(up) {
+                    self.recall(up);
+                }
+            }
+            _ if self.recall_load.is_some() => {}
+            _ => {
+                self.flash = None;
+                if self.composer.input.input(key) {
+                    self.recalled = None;
+                    self.unsent = None;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn submit(&mut self) -> Result<()> {
+        if self.recall_load.is_some() {
+            self.flash = Some("Loading recalled attachments…".into());
+            return Ok(());
+        }
+        let mut prompt = self.composer.prompt();
+        self.flash = None;
+        if prompt.text.trim().is_empty() {
+            return Ok(());
+        }
+
+        let mut text = prompt.text.as_str();
+        while let Some((line, rest)) = text.split_once('\n')
+            && line.trim().is_empty()
+        {
+            text = rest;
+        }
+        while let Some((rest, line)) = text.rsplit_once('\n')
+            && line.trim().is_empty()
+        {
+            text = rest;
+        }
+        if text.len() != prompt.text.len() {
+            prompt.text = text.to_owned();
+        }
+
+        let text = prompt.text.trim();
+        let (name, argument) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        if let Some(command) = Builtin::from_input(name).filter(|command| command.has_options()) {
+            let argument = argument.trim();
+            if argument.is_empty() && prompt.images.is_empty() {
+                self.composer = Composer::from_prompt(Prompt {
+                    text: format!("{name} "),
+                    images: Vec::new(),
+                });
+                self.command_menu_hidden = false;
+                self.command_index = 0;
+            } else if !prompt.images.is_empty() || argument.contains(char::is_whitespace) {
+                self.flash = Some(format!("{name} takes one argument"));
+            } else if self.model_pending || !self.pending_efforts.is_empty() {
+                self.flash = Some("Wait for the pending settings change".into());
+            } else if command == Builtin::Resume {
+                self.resume(argument)?;
+            } else {
+                self.change_settings(command, argument)?;
+            }
+            return Ok(());
+        }
+
+        match Builtin::from_input(text) {
+            Some(Builtin::Fork) if self.status.is_working() => {
+                self.flash = Some("Wait for the current turn to finish before forking".into());
+                return Ok(());
+            }
+            Some(Builtin::Fork) => {
+                self.commands
+                    .send(Command::Fork)
+                    .context("The agent stopped")?;
+                self.status = Status::Working(Some("Forking"));
+            }
+            Some(Builtin::History) => self.overlay = Some(Overlay::History(0)),
+            Some(Builtin::Session) => self.overlay = Some(Overlay::Session),
+            Some(Builtin::Help) => self.overlay = Some(Overlay::Help),
+            Some(Builtin::Latest) => self.top = None,
+            _ if self.status.is_working() => {
+                self.steering.lock().unwrap().push_back(prompt);
+            }
+            _ => self.send(prompt)?,
+        }
+        self.clear_composer();
+        Ok(())
+    }
+
+    fn resume(&mut self, argument: &str) -> Result<()> {
+        if self.status.is_working() {
+            self.flash =
+                Some("Wait for the current turn to finish before resuming another chat".into());
+            return Ok(());
+        }
+        let Ok(id) = Uuid::parse_str(argument) else {
+            self.flash = Some("No saved chat matches".into());
+            return Ok(());
+        };
+        self.clear_composer();
+        if id == self.info.id {
+            return Ok(());
+        }
+
+        self.commands
+            .send(Command::Resume(id))
+            .context("The agent stopped")?;
+        self.resuming = true;
+        self.status = Status::Working(Some("Resuming"));
+        Ok(())
+    }
+
+    fn change_settings(&mut self, builtin: Builtin, argument: &str) -> Result<()> {
+        match builtin {
+            Builtin::Model => {
+                self.commands
+                    .send(Command::SetModel(argument.to_owned()))
+                    .context("The agent stopped")?;
+                self.model_pending = true;
+                if self.status.is_working() {
+                    self.flash = Some("Model change pending until this turn finishes".into());
+                }
+            }
+            Builtin::Effort if self.effort_options().contains(&argument) => {
+                self.set_effort(argument.to_owned())?;
+            }
+            Builtin::Effort => {
+                self.flash = Some(format!("Unknown effort: {argument}"));
+                return Ok(());
+            }
+            _ => unreachable!(),
+        }
+        self.clear_composer();
+        Ok(())
+    }
+
+    fn cycle_effort(&mut self) -> Result<()> {
+        if self.model_pending {
+            self.flash = Some("Wait for the pending model change".into());
+            return Ok(());
+        }
+
+        let current = self.selected_effort();
+        let options = self.effort_options();
+        let next = options
+            .iter()
+            .position(|effort| *effort == current)
+            .map_or(0, |index| (index + 1) % options.len());
+        if options[next] != current {
+            self.set_effort(options[next].to_owned())?;
+        }
+        Ok(())
+    }
+
+    fn set_effort(&mut self, effort: String) -> Result<()> {
+        self.commands
+            .send(Command::SetEffort(effort.clone()))
+            .context("The agent stopped")?;
+        self.pending_efforts.push_back(effort);
+        self.flash = None;
+        Ok(())
+    }
+
+    fn finish_settings_change(&mut self) {
+        self.model_pending = false;
+        self.pending_efforts.pop_front();
+    }
+
+    fn clear_composer(&mut self) {
+        self.recall_load = None;
+        self.composer = Composer::default();
+        self.recalled = None;
+        self.unsent = None;
+    }
+
+    fn send(&mut self, prompt: Prompt) -> Result<()> {
+        let cancel = CancellationToken::new();
+        self.commands
+            .send(Command::Send {
+                prompt,
+                cancel: cancel.clone(),
+                steering: self.steering.clone(),
+            })
+            .context("The agent stopped")?;
+        self.cancel = Some(cancel);
+        self.status = Status::Working(Some("Waiting"));
+        self.top = None;
+        self.drag = None;
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+            self.status = Status::Working(Some("Stopping"));
+        }
+    }
+
+    fn on_agent(&mut self, event: agent::Event) -> Result<()> {
+        match event {
+            agent::Event::Skills(skills) => self.command_items = menu_items(skills),
+            agent::Event::Entry(entry) => {
+                if matches!(entry, Entry::Assistant { .. }) {
+                    self.draft.clear();
+                }
+                if matches!(entry, Entry::User { .. }) {
+                    self.prompt_entries.push(self.history.len());
+                }
+                self.history.push(entry);
+            }
+            agent::Event::Delta(text) => {
+                self.draft.push_str(&text);
+                self.dirty_draft = true;
+            }
+            agent::Event::ClearDraft => {
+                self.draft.clear();
+                self.dirty_draft = true;
+            }
+            agent::Event::Status(status) => {
+                if self
+                    .cancel
+                    .as_ref()
+                    .is_none_or(|cancel| !cancel.is_cancelled())
+                {
+                    self.status = Status::Working(status);
+                }
+            }
+            agent::Event::Usage(usage) => self.usage = usage,
+            agent::Event::SettingsChanged { model, effort } => {
+                self.info.model = model;
+                self.effort = effort;
+                self.finish_settings_change();
+                self.flash = None;
+            }
+            agent::Event::SettingsError(error) => {
+                self.finish_settings_change();
+                self.flash = Some(error);
+            }
+            agent::Event::Forked(id) => {
+                self.info.id = id;
+                self.top = None;
+            }
+            agent::Event::ResumeResult(result) => match *result {
+                Ok(resumed) => {
+                    let mut view = Self::new(
+                        resumed.info,
+                        self.root.clone(),
+                        resumed.history,
+                        resumed.effort,
+                        resumed.usage,
+                        std::mem::take(&mut self.models),
+                        self.commands.clone(),
+                    );
+                    view.command_items = menu_items(resumed.skills);
+                    view.clipboard = self.clipboard.take();
+                    *self = view;
+                }
+                Err(error) => {
+                    self.resuming = false;
+                    self.status = Status::Idle;
+                    self.flash = Some(format!("Could not resume chat: {error:#}"));
+                }
+            },
+            agent::Event::Rewound(rewound) => {
+                self.history = rewound.history;
+                self.prompt_entries = prompt_entries(&self.history);
+                self.recall_load = None;
+                self.composer = Composer::from_prompt(rewound.draft);
+                self.recalled = None;
+                self.unsent = None;
+                self.command_menu_hidden = true;
+                self.top = None;
+                self.drag = None;
+                self.selecting = false;
+                self.pressed_tool = None;
+                self.expanded_tools.clear();
+                self.draft.clear();
+                self.dirty_chat = true;
+                self.flash = rewound.rebuilt_context.then(|| {
+                    "Rebuilt context from earlier chat messages; tool results omitted".into()
+                });
+            }
+            agent::Event::Finished(outcome) => {
+                self.cancel = None;
+                let next = self.steering.lock().unwrap().pop_front();
+                if let Some(prompt) = next {
+                    self.send(prompt)?;
+                } else {
+                    self.status = match outcome {
+                        Outcome::Done => Status::Done,
+                        Outcome::Cancelled => Status::Idle,
+                        Outcome::Failed => Status::Error,
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn move_scroll(&mut self, amount: isize) {
+        self.scroll = self
+            .scroll
+            .saturating_add_signed(amount)
+            .min(self.max_scroll);
+        self.top = (self.scroll < self.max_scroll).then_some(self.scroll);
+    }
+
+    fn mouse(&mut self, mouse: MouseEvent) {
+        let in_chat = self.chat.contains((mouse.column, mouse.row).into());
+        let column = usize::from(mouse.column.saturating_sub(self.chat.x));
+        let mut row = self.scroll + usize::from(mouse.row.saturating_sub(self.chat.y));
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.move_scroll(-1),
+            MouseEventKind::ScrollDown => self.move_scroll(1),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.drag = None;
+                self.selecting = false;
+                self.flash = None;
+                self.pressed_tool = None;
+                if in_chat && let Some(toggle) = self.timeline.tool_toggle(row, column) {
+                    self.pressed_tool = Some((row, column, toggle));
+                }
+                if in_chat && let Some(offset) = self.timeline.offset(row, column) {
+                    self.drag = Some(Drag {
+                        origin: offset.clone(),
+                        end: offset,
+                        position: (row, column),
+                        moved: false,
+                    });
+                    self.selecting = true;
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.pressed_tool = None;
+                if !self.selecting {
+                    return;
+                }
+                if mouse.row >= self.chat.bottom() {
+                    self.move_scroll(1);
+                    row = self.scroll + usize::from(self.chat.height.saturating_sub(1));
+                } else if mouse.row < self.chat.top() {
+                    self.move_scroll(-1);
+                    row = self.scroll;
+                }
+                if let Some(drag) = &mut self.drag {
+                    drag.moved |= drag.position != (row, column);
+                    if let Some(offset) = self.timeline.offset(row, column) {
+                        drag.end = offset;
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let selecting = std::mem::take(&mut self.selecting);
+                if let Some((pressed_row, pressed_column, toggle)) = self.pressed_tool.take()
+                    && in_chat
+                    && (pressed_row, pressed_column) == (row, column)
+                    && self.timeline.tool_toggle(row, column) == Some(toggle)
+                {
+                    if !self.expanded_tools.remove(&toggle) {
+                        self.expanded_tools.insert(toggle);
+                    }
+                    self.drag = None;
+                    self.top = Some(self.scroll);
+                    let index = match toggle {
+                        ToolToggle::Group(index)
+                        | ToolToggle::Input(index)
+                        | ToolToggle::Output(index) => index,
+                    };
+                    let position = self
+                        .tool_groups
+                        .partition_point(|group| group.entry <= index);
+                    if let Some(group) = position
+                        .checked_sub(1)
+                        .and_then(|index| self.tool_groups.get(index))
+                        && self
+                            .relayout_from
+                            .is_none_or(|start| group.entry < start.entry)
+                    {
+                        self.relayout_from = Some(*group);
+                    }
+                } else if selecting && self.drag.as_ref().is_some_and(|drag| drag.moved) {
+                    self.copy_selection();
+                } else if selecting
+                    && let Some(drag) = &self.drag
+                    && in_chat
+                    && drag.position == (row, column)
+                    && let Some(link) = self.timeline.link(row, column)
+                    && let Err(error) = open_link(&self.info.cwd, link)
+                {
+                    self.flash = Some(error.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn clipboard(&mut self) -> Result<&mut arboard::Clipboard> {
+        if self.clipboard.is_none() {
+            self.clipboard = Some(arboard::Clipboard::new()?);
+        }
+        self.clipboard.as_mut().context("Clipboard is unavailable")
+    }
+
+    fn copy_selection(&mut self) -> bool {
+        let Some(range) = self.drag.as_ref().and_then(Drag::range) else {
+            return false;
+        };
+        let Some(text) = self.timeline.copied.get(range) else {
+            return false;
+        };
+        let text = text.to_owned();
+        self.flash = Some(
+            match self
+                .clipboard()
+                .and_then(|clipboard| Ok(clipboard.set_text(text)?))
+            {
+                Ok(()) => "Copied to clipboard".into(),
+                Err(error) => format!("Could not copy: {error}"),
+            },
+        );
+        true
+    }
+
+    fn paste_text(&mut self, text: &str) {
+        self.recalled = None;
+        self.unsent = None;
+        if let Some(path) = attachments::dropped_file(text, &self.info.cwd) {
+            let bytes = attachments::read_file(&path);
+            self.attach(bytes);
+        } else {
+            self.composer
+                .input
+                .insert_str(clean(&text.replace("\r\n", "\n").replace('\r', "\n")));
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        match self.clipboard().and_then(attachments::paste_image) {
+            Ok(Some(bytes)) => self.attach(Ok(bytes)),
+            Ok(None) => match self
+                .clipboard()
+                .and_then(|clipboard| Ok(clipboard.get_text()?))
+            {
+                Ok(text) => self.paste_text(&text),
+                Err(error) => self.flash = Some(format!("Nothing to paste: {error}")),
+            },
+            Err(error) => self.flash = Some(format!("Could not paste: {error}")),
+        }
+    }
+
+    fn attach(&mut self, bytes: Result<Vec<u8>>) {
+        if self.recall_load.is_some() {
+            self.flash = Some("Loading recalled attachments…".into());
+            return;
+        }
+        self.recalled = None;
+        self.unsent = None;
+        self.flash = match bytes {
+            Ok(bytes) => {
+                (!self.composer.attach(bytes)).then(|| "Up to three images per prompt".into())
+            }
+            Err(error) => Some(error.to_string()),
+        };
+    }
+
+    fn prompts(&self) -> impl ExactSizeIterator<Item = (usize, &Entry)> {
+        self.prompt_entries
+            .iter()
+            .rev()
+            .map(|&index| (index, &self.history[index]))
+    }
+
+    fn recall(&mut self, up: bool) {
+        if self.recall_load.is_some() {
+            return;
+        }
+        let index = match (up, self.recalled) {
+            (true, None) => 0,
+            (true, Some(index)) => index + 1,
+            (false, Some(index)) if index > 0 => index - 1,
+            (false, Some(_)) => {
+                self.recall_load = None;
+                if self.flash.as_deref() == Some("Loading recalled attachments…") {
+                    self.flash = None;
+                }
+                self.composer = Composer::from_prompt(self.unsent.take().unwrap_or_default());
+                self.recalled = None;
+                return;
+            }
+            (false, None) => return,
+        };
+        let Some((_, Entry::User { text, images, .. })) = self.prompts().nth(index) else {
+            return;
+        };
+        let prompt = Prompt {
+            text: text.clone(),
+            images: Vec::new(),
+        };
+        let images = images.clone();
+        if self.recalled.is_none() {
+            self.unsent = Some(self.composer.prompt());
+        }
+        self.recall_load = if images.is_empty() {
+            if self.flash.as_deref() == Some("Loading recalled attachments…") {
+                self.flash = None;
+            }
+            None
+        } else {
+            self.flash = Some("Loading recalled attachments…".into());
+            let session = self.root.join("sessions").join(self.info.id.to_string());
+            Some(tokio::task::spawn_blocking(move || {
+                images
+                    .into_iter()
+                    .filter_map(|image| {
+                        let bytes = attachments::read_file(&image.path(&session)).ok()?;
+                        Some(Image {
+                            number: image.number,
+                            bytes,
+                        })
+                    })
+                    .collect()
+            }))
+        };
+        self.recalled = Some(index);
+        self.composer = Composer::from_prompt(prompt);
+    }
+
+    fn overlay_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(Overlay::History(selected)) = self.overlay else {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+                self.overlay = None;
+            }
+            return Ok(());
+        };
+        match key.code {
+            KeyCode::Esc => self.overlay = None,
+            KeyCode::Enter => {
+                let target = self.prompts().nth(selected).map(|(index, _)| index);
+                self.overlay = None;
+                if let Some(index) = target {
+                    if self.status.is_working() {
+                        self.flash =
+                            Some("Wait for the current turn to finish before rewinding".into());
+                    } else {
+                        self.commands
+                            .send(Command::Rewind(index))
+                            .context("The agent stopped")?;
+                        self.status = Status::Working(Some("Rewinding"));
+                    }
+                }
+            }
+            KeyCode::Up => self.overlay = Some(Overlay::History(selected.saturating_sub(1))),
+            KeyCode::Down => {
+                let last = self.prompts().count().saturating_sub(1);
+                self.overlay = Some(Overlay::History((selected + 1).min(last)));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self, frame: &mut Frame) {
+        let area = frame.area();
+        let input_height = self.composer.height(area.width);
+        let gap = u16::from(area.height >= input_height + 3);
+        let matches = self.command_matches();
+        let menu_height = area
+            .height
+            .saturating_sub(input_height + gap + 2)
+            .min(matches.len().min(6) as u16);
+        let pending = self.steering.lock().unwrap();
+        let steering_height = area
+            .height
+            .saturating_sub(input_height + gap + menu_height + 2)
+            .min(pending.len().min(3) as u16);
+        let [chat, _, steering, input, menu, footer] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(gap),
+            Constraint::Length(steering_height),
+            Constraint::Length(input_height),
+            Constraint::Length(menu_height),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        for (index, prompt) in pending
+            .iter()
+            .take(usize::from(steering_height))
+            .enumerate()
+        {
+            let row = Rect::new(steering.x, steering.y + index as u16, steering.width, 1);
+            let preview = clean(prompt.text.lines().next().unwrap_or_default());
+            frame.render_widget(Line::from(format!("Steering: {preview}")).dim(), row);
+        }
+        drop(pending);
+        self.draw_command_menu(frame, menu, &matches);
+
+        if self.dirty_chat || chat.width != self.chat.width {
+            self.timeline = Timeline::default();
+            self.tool_groups.clear();
+            self.relayout_from = None;
+            self.draft_start = ChatPosition::default();
+            self.update_chat(chat.width.into());
+            self.dirty_chat = false;
+        } else if self.relayout_from.is_some() || self.draft_start.entry != self.history.len() {
+            self.update_chat(chat.width.into());
+        }
+        if self.dirty_draft {
+            self.draft_start.truncate(&mut self.timeline);
+            // shortcut: only the latest part is shown until the complete reply is committed.
+            const PREVIEW_BYTES: usize = 16 * 1024;
+            let start = self
+                .draft
+                .ceil_char_boundary(self.draft.len().saturating_sub(PREVIEW_BYTES));
+            if start != 0 {
+                self.timeline.ui(
+                    "… Showing the latest part of the streaming reply",
+                    Style::default().dim(),
+                );
+            }
+            markdown::render(
+                &mut self.timeline,
+                &clean(&self.draft[start..]),
+                chat.width.into(),
+            );
+            self.dirty_draft = false;
+        }
+        self.chat = chat;
+        self.max_scroll = self
+            .timeline
+            .rows
+            .len()
+            .saturating_sub(usize::from(chat.height));
+        self.scroll = self.top.unwrap_or(self.max_scroll).min(self.max_scroll);
+        self.page = usize::from(chat.height.saturating_sub(1).max(1));
+
+        let selection = self.drag.as_ref().and_then(Drag::range);
+        for (y, row) in (chat.top()..chat.bottom()).zip(self.timeline.rows.iter().skip(self.scroll))
+        {
+            row.draw(
+                frame,
+                Rect::new(chat.x, y, chat.width, 1),
+                &self.timeline.copied,
+                selection.as_ref(),
+            );
+        }
+        self.composer.draw(frame, input, self.overlay.is_none());
+        draw_footer(frame, footer, self.status_line(), self.status);
+        if let Some(overlay) = self.overlay {
+            self.draw_overlay(frame, chat, overlay);
+        }
+    }
+
+    fn draw_command_menu(&self, frame: &mut Frame, area: Rect, items: &[Completion<'_>]) {
+        if area.is_empty() {
+            return;
+        }
+        let visible = usize::from(area.height);
+        let selected = self.command_index.min(items.len().saturating_sub(1));
+        let start = (selected + 1).saturating_sub(visible);
+        let name_width = if self
+            .command_prefix()
+            .is_some_and(|prefix| prefix.contains(char::is_whitespace))
+        {
+            items.iter().map(|item| item.label.len()).max()
+        } else {
+            self.command_items.iter().map(CommandItem::name_width).max()
+        }
+        .unwrap_or(0)
+        .min(usize::from(area.width) / 2);
+
+        for (index, item) in items.iter().skip(start).take(visible).enumerate() {
+            let row = Rect::new(area.x, area.y + index as u16, area.width, 1);
+            if index + start == selected {
+                frame.buffer_mut().set_style(
+                    row,
+                    Style::default().fg(Color::White).bg(HIGHLIGHT_BACKGROUND),
+                );
+            }
+
+            if let Some(bytes) = item.size {
+                let size = Line::from(file_size(bytes)).dim().right_aligned();
+                let [name, detail] = Layout::horizontal([
+                    Constraint::Fill(1),
+                    Constraint::Length(size.width() as u16),
+                ])
+                .spacing(2)
+                .areas(row);
+                frame.render_widget(Line::from(item.label.as_str()), name);
+                frame.render_widget(size, detail);
+                continue;
+            }
+
+            let name = format!("{:<name_width$.name_width$}  ", item.label);
+            let description = clean(item.description).dim();
+            frame.render_widget(Line::from(vec![name.into(), description]), row);
+        }
+    }
+
+    fn update_chat(&mut self, width: usize) {
+        let mut start = self.relayout_from.take().unwrap_or(self.draft_start);
+        if start.entry == self.draft_start.entry
+            && matches!(self.history.get(start.entry), Some(Entry::Activity { .. }))
+            && start.entry.checked_sub(1).is_some_and(|index| {
+                matches!(self.history.get(index), Some(Entry::Activity { .. }))
+            })
+            && let Some(group) = self.tool_groups.last()
+        {
+            start = *group;
+        }
+        start.truncate(&mut self.timeline);
+        self.tool_groups.truncate(
+            self.tool_groups
+                .partition_point(|group| group.entry < start.entry),
+        );
+
+        let document = &mut self.timeline;
+        let mut history = self.history.iter().enumerate().skip(start.entry).peekable();
+        while let Some((index, entry)) = history.next() {
+            match entry {
+                Entry::User { text, .. } => {
+                    if document
+                        .rows
+                        .last()
+                        .is_some_and(|row| !row.spans.is_empty())
+                    {
+                        document.rows.push(Row::default());
+                    }
+                    document.plain(
+                        &clean(text),
+                        width,
+                        Style::default().fg(Color::White),
+                        Some(HIGHLIGHT_BACKGROUND),
+                    );
+                }
+                Entry::Assistant { text } => {
+                    markdown::render(document, &clean(text), width);
+                }
+                Entry::Rewind { .. } => {}
+                Entry::Notice { text } => {
+                    document.ui(&clean(text).replace('\n', " "), Style::default().dim());
+                }
+                Entry::Activity { .. } => {
+                    self.tool_groups.push(ChatPosition::at_end(index, document));
+                    while matches!(history.peek(), Some((_, Entry::Activity { .. }))) {
+                        history.next();
+                    }
+                    let end = history
+                        .peek()
+                        .map_or(self.history.len(), |(index, _)| *index);
+                    Self::draw_tool_group(
+                        &self.expanded_tools,
+                        document,
+                        width,
+                        index,
+                        &self.history[index..end],
+                    );
+                }
+            }
+        }
+        self.draft_start = ChatPosition::at_end(self.history.len(), document);
+        self.dirty_draft = true;
+    }
+
+    fn draw_tool_group(
+        expanded_tools: &HashSet<ToolToggle>,
+        document: &mut Timeline,
+        width: usize,
+        start: usize,
+        entries: &[Entry],
+    ) {
+        let group = ToolToggle::Group(start);
+        tool_label(document, &activity_summary(entries), group);
+        if !expanded_tools.contains(&group) {
+            return;
+        }
+
+        for (offset, entry) in entries.iter().enumerate() {
+            if let Entry::Activity { detail, code, .. } = entry {
+                Self::draw_tool_details(
+                    expanded_tools,
+                    document,
+                    width,
+                    start + offset,
+                    code.as_deref(),
+                    detail,
+                );
+            }
+        }
+    }
+
+    fn draw_tool_details(
+        expanded_tools: &HashSet<ToolToggle>,
+        document: &mut Timeline,
+        width: usize,
+        index: usize,
+        code: Option<&str>,
+        detail: &str,
+    ) {
+        let input = ToolToggle::Input(index);
+        let code = clean(code.unwrap_or("Python input not saved"));
+        let indent = 2.min(width.saturating_sub(1));
+        if !expanded_tools.contains(&input) {
+            let preview = code.split_whitespace().collect::<Vec<_>>().join(" ");
+            let preview = if preview.is_empty() {
+                "(empty Python input)"
+            } else {
+                &preview
+            };
+            tool_label(document, &format!("{}{preview}", " ".repeat(indent)), input);
+            return;
+        }
+
+        let code = if code.trim().is_empty() {
+            "(empty Python input)"
+        } else {
+            &code
+        };
+        tool_text(document, code, width, indent, Style::default(), input);
+
+        if detail.is_empty() {
+            return;
+        }
+
+        let output = ToolToggle::Output(index);
+        if expanded_tools.contains(&output) {
+            document.gap();
+            tool_text(
+                document,
+                &clean(detail.strip_suffix('\n').unwrap_or(detail)),
+                width,
+                indent,
+                Style::default().dim(),
+                output,
+            );
+        } else {
+            let lines = detail.lines().count();
+            let unit = if lines == 1 { "line" } else { "lines" };
+            let label = format!("{}Show {lines} {unit} of output", " ".repeat(indent));
+            tool_label(document, &label, output);
+        }
+    }
+
+    fn status_line(&self) -> String {
+        let effort = self.selected_effort();
+        let input = (self.usage.model == self.info.model && self.usage.last.input_tokens > 0)
+            .then_some(self.usage.last.input_tokens);
+        let context_window = self
+            .current_model()
+            .and_then(|model| model.context_window)
+            .filter(|limit| *limit > 0);
+        let context = match (input, context_window) {
+            (Some(input), Some(limit)) => {
+                let percent = input as f64 * 100.0 / limit as f64;
+                format!("{percent:.1}%/{}", tokens(limit))
+            }
+            (None, Some(limit)) => format!("?/{}", tokens(limit)),
+            (Some(input), None) => format!("{} context", tokens(input)),
+            (None, None) => "context pending".into(),
+        };
+        let mut parts = vec![self.info.model.clone(), effort.into(), context];
+        if let Some(flash) = &self.flash {
+            parts.push(flash.clone());
+        }
+        if self.top.is_some() {
+            parts.push("Ctrl+End latest".into());
+        }
+        clean(&parts.join(" "))
+    }
+
+    fn draw_overlay(&self, frame: &mut Frame, chat: Rect, overlay: Overlay) {
+        if chat.height < 3 || chat.width < 4 {
+            return;
+        }
+        let width = chat.width.min(76);
+        let max_rows = usize::from(chat.height - 2).min(14);
+        let (title, lines) = match overlay {
+            Overlay::Help => (
+                " Keys ",
+                vec![
+                    Line::from("Enter send · Shift+Enter / Ctrl+J newline"),
+                    Line::from("Esc stop · F10 quit"),
+                    Line::from("Ctrl+C clear draft or quit if empty"),
+                    Line::from("Drag to copy chat text · Ctrl+C copy again · Click to open links"),
+                    Line::from("Ctrl+V paste image or text · Drop an image file to attach"),
+                    Line::from("Page Up / Down scroll · Ctrl+End latest · Up / Down recall"),
+                    Line::from("/ opens the command menu · Shift+Tab cycles reasoning effort"),
+                ],
+            ),
+            Overlay::Session => (
+                " Session ",
+                vec![
+                    Line::from(self.info.id.to_string()),
+                    Line::from(clean(&self.info.cwd.display().to_string())),
+                    Line::from(format!(
+                        "{} input · {} output tokens recorded",
+                        self.usage.total_input, self.usage.total_output
+                    )),
+                ],
+            ),
+            Overlay::History(selected) => {
+                let start = (selected + 1).saturating_sub(max_rows);
+                let mut lines: Vec<_> = self
+                    .prompts()
+                    .enumerate()
+                    .skip(start)
+                    .take(max_rows)
+                    .filter_map(|(index, (_, entry))| {
+                        let Entry::User { text, .. } = entry else {
+                            return None;
+                        };
+                        let label = prompt_preview(text, usize::from(width - 2));
+                        Some(if index == selected {
+                            Line::from(label).reversed()
+                        } else {
+                            Line::from(label)
+                        })
+                    })
+                    .collect();
+                if lines.is_empty() {
+                    lines.push(Line::from("No earlier prompts"));
+                }
+                (" History · Enter to rewind ", lines)
+            }
+        };
+        let height = (lines.len().min(max_rows) as u16 + 2).min(chat.height);
+        let area = Rect::new(
+            chat.x + (chat.width - width) / 2,
+            chat.y + (chat.height - height) / 2,
+            width,
+            height,
+        );
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(Text::from(lines)).block(Block::bordered().title(title)),
+            area,
+        );
+    }
+}
+
+fn prompt_entries(history: &[Entry]) -> Vec<usize> {
+    history
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| matches!(entry, Entry::User { .. }).then_some(index))
+        .collect()
+}
+
+fn prompt_preview(text: &str, limit: usize) -> String {
+    let mut label = String::new();
+    let mut space = false;
+    for ch in text.chars().take(limit * 4) {
+        if ch.is_whitespace() {
+            space = !label.is_empty();
+        } else if !ch.is_control() {
+            if space {
+                label.push(' ');
+                space = false;
+            }
+            label.push(ch);
+            if label.len() >= limit * 2 {
+                break;
+            }
+        }
+    }
+    label
+}
+
+fn activity_summary(entries: &[Entry]) -> String {
+    let mut shell_commands = 0u64;
+    let mut other = BTreeMap::new();
+    let mut calls_by_server = BTreeMap::new();
+    for entry in entries {
+        let Entry::Activity {
+            summary, mcp_calls, ..
+        } = entry
+        else {
+            continue;
+        };
+
+        let commands = summary.strip_prefix("Ran ").and_then(|tail| {
+            tail.strip_suffix(" shell commands")
+                .or_else(|| tail.strip_suffix(" shell command"))
+                .and_then(|count| count.parse::<u64>().ok())
+        });
+        if let Some(commands) = commands {
+            shell_commands = shell_commands.saturating_add(commands);
+        } else if summary != "Ran Python" {
+            *other.entry(summary).or_insert(0usize) += 1;
+        }
+
+        for (server, count) in mcp_calls {
+            *calls_by_server.entry(server).or_insert(0usize) += count;
+        }
+    }
+
+    let python_calls = entries.len();
+    let unit = if python_calls == 1 { "call" } else { "calls" };
+    let mut parts = vec![format!("Ran {python_calls} Python {unit}")];
+    if shell_commands > 0 {
+        let unit = if shell_commands == 1 { "call" } else { "calls" };
+        parts.push(format!("{shell_commands} shell {unit}"));
+    }
+
+    let mut calls: Vec<_> = calls_by_server.into_iter().collect();
+    calls.sort_by_key(|&(server, count)| (std::cmp::Reverse(count), server));
+    for (server, count) in calls {
+        let unit = if count == 1 { "call" } else { "calls" };
+        let server = clean(server).replace(['\n', '\t'], " ");
+        parts.push(format!("{count} {server} {unit}"));
+    }
+    for (summary, count) in other {
+        let summary = clean(summary).replace(['\n', '\t'], " ");
+        parts.push(if count == 1 {
+            summary
+        } else {
+            format!("{summary} {count} times")
+        });
+    }
+
+    parts.join(", ")
+}
+
+fn tool_label(document: &mut Timeline, label: &str, toggle: ToolToggle) {
+    let mut row = Row::new(vec![decoration(label, Style::default().dim())]);
+    row.tool_toggle = Some((0..row.spans[0].width, toggle));
+    document.rows.push(row);
+}
+
+fn tool_text(
+    document: &mut Timeline,
+    text: &str,
+    width: usize,
+    indent: usize,
+    style: Style,
+    toggle: ToolToggle,
+) {
+    let first = document.rows.len();
+    document.plain(text, width.saturating_sub(indent), style, None);
+    let padding = " ".repeat(indent);
+    for row in &mut document.rows[first..] {
+        row.spans.insert(0, decoration(&padding, Style::default()));
+        row.tool_toggle = Some((indent..width, toggle));
+    }
+}
+
+fn file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+
+    let mut size = bytes as f64;
+    for unit in ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"] {
+        size /= 1024.0;
+        if size < 1024.0 || unit == "EiB" {
+            return format!("{size:.1} {unit}");
+        }
+    }
+    unreachable!()
+}
+
+fn tokens(count: u64) -> String {
+    if count < 1000 {
+        count.to_string()
+    } else if count.is_multiple_of(1000) {
+        format!("{}k", count / 1000)
+    } else {
+        format!("{:.1}k", count as f64 / 1000.0)
+    }
+}
+
+fn open_link(cwd: &Path, link: &str) -> Result<()> {
+    if link.chars().any(char::is_control) {
+        bail!("Invalid link");
+    }
+    let path = match reqwest::Url::parse(link) {
+        Ok(url) if matches!(url.scheme(), "http" | "https" | "mailto") => {
+            return open::that_detached(url.as_str()).context("Could not open link");
+        }
+        Ok(url) if url.scheme() == "file" => url
+            .to_file_path()
+            .map_err(|()| anyhow::anyhow!("Invalid file link"))?,
+        Ok(_) => bail!("Unsupported link type"),
+        Err(_) => reqwest::Url::from_directory_path(cwd)
+            .ok()
+            .and_then(|base| base.join(link).ok())
+            .and_then(|url| url.to_file_path().ok())
+            .context("Invalid file link")?,
+    };
+    if !path.is_file() {
+        bail!("File link does not exist: {}", path.display());
+    }
+    #[cfg(target_os = "macos")]
+    tokio::process::Command::new("open")
+        .arg("-t")
+        .arg(&path)
+        .spawn()
+        .context("Could not open file")?;
+    #[cfg(not(target_os = "macos"))]
+    open::that_detached(&path).context("Could not open file")?;
+    Ok(())
+}
+
+fn draw_footer(frame: &mut Frame, footer: Rect, details_text: String, status: Status) {
+    let activity = match status {
+        Status::Working(Some(label)) => label,
+        _ => "",
+    };
+    let activity = Line::from(activity).dim().right_aligned();
+    let [details, label] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(activity.width() as u16),
+    ])
+    .spacing(u16::from(activity.width() > 0))
+    .areas(footer);
+    frame.render_widget(Line::from(details_text).dim(), details);
+    frame.render_widget(activity, label);
+}

@@ -1,0 +1,351 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use eventsource_stream::{EventStreamError, Eventsource as _};
+use futures_util::StreamExt as _;
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap as _};
+use serde_json::{Value, json};
+
+use crate::attachments::PROMPT_ID;
+use crate::auth::Auth;
+use crate::config::ModelSettings;
+use crate::session::{SessionInfo, read_json, write_json};
+
+pub const PROVIDER: &str = "openai";
+
+const API: &str = "https://api.openai.com/v1";
+const CATALOG_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+
+pub enum ResponseDelta {
+    ReasoningStarted,
+    ReasoningFinished,
+    Text(String),
+    GeneratingTool,
+}
+
+pub struct OpenAi {
+    client: Client,
+    catalog_path: PathBuf,
+    pub auth: Auth,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Model {
+    #[serde(alias = "id")]
+    pub slug: String,
+    pub context_window: Option<u64>,
+    pub supported_reasoning_levels: Option<Vec<ReasoningLevel>>,
+    visibility: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ReasoningLevel {
+    Name(String),
+    Detail { effort: String },
+}
+
+impl ReasoningLevel {
+    pub fn effort(&self) -> &str {
+        match self {
+            Self::Name(effort) | Self::Detail { effort } => effort,
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+pub struct Response {
+    pub items: Vec<Value>,
+    pub usage: Option<Usage>,
+    pub tier: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct RejectedTranscript;
+
+impl std::fmt::Display for RejectedTranscript {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Responses rejected the request")
+    }
+}
+
+impl std::error::Error for RejectedTranscript {}
+
+#[derive(Debug)]
+pub struct InterruptedStream;
+
+impl std::fmt::Display for InterruptedStream {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The OpenAI stream ended before the response completed")
+    }
+}
+
+impl std::error::Error for InterruptedStream {}
+
+impl OpenAi {
+    pub fn new(root: &Path) -> Result<Self> {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(120))
+            .build()?;
+        let auth = Auth::new(root, client.clone());
+        let catalog_path = root.join("models.json");
+        Ok(Self {
+            client,
+            catalog_path,
+            auth,
+        })
+    }
+
+    pub async fn login(&self) -> Result<()> {
+        self.auth.login().await?;
+        let _ = std::fs::remove_file(&self.catalog_path);
+        Ok(())
+    }
+
+    pub async fn cached_models(&self, needs_default_model: bool) -> Result<Vec<Model>> {
+        let cached = read_json::<Vec<Model>>(&self.catalog_path)
+            .ok()
+            .filter(|models| !models.is_empty());
+
+        if needs_default_model && cached.is_none() {
+            return self.models().await;
+        }
+
+        let fresh = self
+            .catalog_path
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age < CATALOG_MAX_AGE);
+        if fresh && let Some(models) = cached {
+            return Ok(models);
+        }
+
+        match tokio::time::timeout(Duration::from_secs(3), self.models()).await {
+            Ok(Ok(models)) => Ok(models),
+            _ => Ok(cached.unwrap_or_default()),
+        }
+    }
+
+    pub async fn models(&self) -> Result<Vec<Model>> {
+        #[derive(Deserialize)]
+        struct Catalog {
+            #[serde(alias = "data")]
+            models: Vec<Model>,
+        }
+
+        let token = self.auth.access_token().await?;
+        let response = self
+            .client
+            .get(format!("{API}/models"))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        let catalog: Catalog = check_status(response).await?.json().await?;
+        let models: Vec<_> = catalog
+            .models
+            .into_iter()
+            .filter(|model| {
+                model
+                    .visibility
+                    .as_deref()
+                    .is_none_or(|visibility| visibility == "list")
+            })
+            .collect();
+        let _ = write_json(&self.catalog_path, &models);
+        Ok(models)
+    }
+
+    pub async fn respond(
+        &self,
+        session: &SessionInfo,
+        settings: &ModelSettings,
+        prompt: &str,
+        items: &[Value],
+        mut delta: impl FnMut(ResponseDelta),
+    ) -> Result<Response> {
+        let token = self.auth.access_token().await?;
+        let input = items
+            .iter()
+            .filter(|item| item["type"] != "reasoning" || item["encrypted_content"].is_string())
+            .map(InputItem)
+            .collect();
+        let id = session.id;
+        let mut request = json!({
+            "model": session.model,
+            "instructions": prompt,
+            "store": false,
+            "stream": true,
+            "parallel_tool_calls": false,
+            "include": ["reasoning.encrypted_content"],
+            "prompt_cache_key": id,
+            "tools": [{
+                "type": "namespace",
+                "name": "bare",
+                "description": "Run code in the local workspace.",
+                "tools": [{
+                    "type": "function",
+                    "name": "python",
+                    "description": "Run Python in a fresh process. Scripts support top-level `await` and can use `asyncio` to run tasks concurrently within a single tool call. `bash(command)` returns shell output in `.stdout`. Python helpers such as `bash` and `mcp.call` are synchronous; use `asyncio.to_thread` to run blocking helpers concurrently. Print only what you need. Attach images with `image(path)`. Import standard-library modules directly. To install a third-party package, run `bare python add <package>`.",
+                    "strict": true,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"code": {"type": "string"}},
+                        "required": ["code"],
+                        "additionalProperties": false
+                    }
+                }]
+            }],
+        });
+
+        if let Some(effort) = &settings.reasoning_effort {
+            request["reasoning"] = json!({"effort": effort});
+        }
+        if let Some(tier) = &settings.service_tier {
+            request["service_tier"] = json!(tier);
+        }
+
+        let response = self
+            .client
+            .post(format!("{API}/responses"))
+            .bearer_auth(token)
+            .header("session_id", id.to_string())
+            .json(&ResponseRequest {
+                input,
+                parameters: request,
+            })
+            .send()
+            .await?;
+        let mut events = check_status(response).await?.bytes_stream().eventsource();
+
+        while let Some(event) = events.next().await {
+            let event = match event {
+                Ok(event) => event,
+                Err(EventStreamError::Transport(error)) => {
+                    return Err(anyhow::Error::new(error).context(InterruptedStream));
+                }
+                Err(error) => return Err(error).context("Could not read the Responses stream"),
+            };
+            if event.data == "[DONE]" {
+                break;
+            }
+            let mut data: Value =
+                serde_json::from_str(&event.data).context("Invalid Responses stream event")?;
+            match data["type"].as_str().unwrap_or(&event.event) {
+                "response.output_item.added" if data["item"]["type"] == "reasoning" => {
+                    delta(ResponseDelta::ReasoningStarted);
+                }
+                "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                    delta(ResponseDelta::ReasoningStarted);
+                }
+                "response.output_item.done" if data["item"]["type"] == "reasoning" => {
+                    delta(ResponseDelta::ReasoningFinished);
+                }
+                "response.output_text.delta" | "response.refusal.delta" => {
+                    if let Some(text) = data["delta"].as_str() {
+                        delta(ResponseDelta::Text(text.to_owned()));
+                    }
+                }
+                "response.output_item.added" if data["item"]["type"] == "function_call" => {
+                    delta(ResponseDelta::GeneratingTool);
+                }
+                "response.function_call_arguments.delta" => {
+                    delta(ResponseDelta::GeneratingTool);
+                }
+                "response.completed" => {
+                    let items = serde_json::from_value(data["response"]["output"].take())?;
+                    let usage = serde_json::from_value(data["response"]["usage"].take())?;
+                    let tier = data["response"]["service_tier"].as_str().map(str::to_owned);
+                    return Ok(Response { items, usage, tier });
+                }
+                "response.failed" | "error" => {
+                    let error = data.pointer("/response/error").unwrap_or(&data);
+                    let message = error_message(error);
+                    if is_input_error(error) {
+                        return Err(anyhow::Error::new(RejectedTranscript).context(message));
+                    }
+                    bail!("{message}");
+                }
+                "response.incomplete" => {
+                    let reason = data
+                        .pointer("/response/incomplete_details/reason")
+                        .and_then(Value::as_str);
+                    bail!(
+                        "OpenAI returned an incomplete response: {}",
+                        reason.unwrap_or("unknown reason")
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        Err(InterruptedStream.into())
+    }
+}
+
+#[derive(Serialize)]
+struct ResponseRequest<'a> {
+    input: Vec<InputItem<'a>>,
+    #[serde(flatten)]
+    parameters: Value,
+}
+
+struct InputItem<'a>(&'a Value);
+
+impl Serialize for InputItem<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(object) = self.0.as_object() else {
+            return self.0.serialize(serializer);
+        };
+        let mut map = serializer.serialize_map(None)?;
+        for (key, value) in object {
+            // Stored item IDs aren't usable with store: false. Prompt IDs are local metadata.
+            if !matches!(key.as_str(), "id" | PROMPT_ID) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+async fn check_status(response: reqwest::Response) -> Result<reqwest::Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+
+    let body: Value = response.json().await.unwrap_or_default();
+    let error = &body["error"];
+    let message = format!("OpenAI {status}: {}", error_message(error));
+    if status == StatusCode::BAD_REQUEST && is_input_error(error) {
+        return Err(anyhow::Error::new(RejectedTranscript).context(message));
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        bail!("{message}. Run `bare login` to reconnect.");
+    }
+    bail!("{message}");
+}
+
+fn is_input_error(error: &Value) -> bool {
+    error["type"] == "invalid_request_error"
+        && error["param"].as_str().is_some_and(|param| {
+            param == "input" || param.starts_with("input[") || param.starts_with("input.")
+        })
+}
+
+fn error_message(error: &Value) -> String {
+    let message = error["message"].as_str().unwrap_or("Request failed");
+    match error["code"].as_str() {
+        Some(code) => format!("{message} ({code})"),
+        None => message.to_owned(),
+    }
+}

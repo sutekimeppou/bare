@@ -1,0 +1,323 @@
+use std::ops::Range;
+use std::rc::Rc;
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone)]
+pub struct Run {
+    pub text: String,
+    pub style: Style,
+    pub link: Option<Rc<str>>,
+}
+
+impl Run {
+    pub fn new(text: impl Into<String>, style: Style) -> Self {
+        Self {
+            text: text.into(),
+            style,
+            link: None,
+        }
+    }
+}
+
+enum SpanText {
+    Copied(Range<usize>),
+    Decoration(String),
+}
+
+pub struct Span {
+    text: SpanText,
+    pub width: usize,
+    style: Style,
+    link: Option<Rc<str>>,
+}
+
+pub fn decoration(text: &str, style: Style) -> Span {
+    Span {
+        text: SpanText::Decoration(text.into()),
+        width: text.width(),
+        style,
+        link: None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolToggle {
+    Group(usize),
+    Input(usize),
+    Output(usize),
+}
+
+#[derive(Default)]
+pub struct Row {
+    pub spans: Vec<Span>,
+    pub background: Option<Color>,
+    pub tool_toggle: Option<(Range<usize>, ToolToggle)>,
+}
+
+impl Row {
+    pub fn new(spans: Vec<Span>) -> Self {
+        Self {
+            spans,
+            ..Self::default()
+        }
+    }
+
+    fn nearest_text(&self, column: usize, copied: &str) -> Option<Range<usize>> {
+        let mut x = 0;
+        let mut best = None;
+        let mut distance = usize::MAX;
+        for span in &self.spans {
+            let SpanText::Copied(range) = &span.text else {
+                x += span.width;
+                continue;
+            };
+            for (offset, grapheme) in copied[range.clone()].grapheme_indices(true) {
+                let width = grapheme_width(grapheme);
+                if width == 0 {
+                    continue;
+                }
+                let away = column.abs_diff(column.clamp(x, x + width - 1));
+                if away < distance {
+                    distance = away;
+                    best = Some(range.start + offset..range.start + offset + grapheme.len());
+                }
+                if away == 0 {
+                    return best;
+                }
+                x += width;
+            }
+        }
+        best
+    }
+
+    pub fn draw(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        copied: &str,
+        selection: Option<&Range<usize>>,
+    ) {
+        let mut x = area.x;
+        let buffer = frame.buffer_mut();
+        if let Some(background) = self.background {
+            buffer.set_style(area, Style::default().bg(background));
+        }
+        for span in &self.spans {
+            if x >= area.right() {
+                break;
+            }
+            let mut draw = |text: &str, style| {
+                for (index, part) in text.split('\t').enumerate() {
+                    if index != 0 {
+                        if area.right().saturating_sub(x) < 4 {
+                            x = area.right();
+                            break;
+                        }
+                        x = buffer.set_stringn(x, area.y, "    ", 4, style).0;
+                    }
+                    let remaining = area.right().saturating_sub(x);
+                    x = buffer
+                        .set_stringn(x, area.y, part, remaining.into(), style)
+                        .0;
+                    if part.width() > remaining.into() {
+                        x = area.right();
+                        break;
+                    }
+                }
+            };
+            match &span.text {
+                SpanText::Decoration(text) => draw(text, span.style),
+                SpanText::Copied(range) => {
+                    let selected =
+                        selection.map(|s| s.start.max(range.start)..s.end.min(range.end));
+                    if let Some(selected) = selected.filter(|s| {
+                        s.start < s.end
+                            && copied.is_char_boundary(s.start)
+                            && copied.is_char_boundary(s.end)
+                    }) {
+                        draw(&copied[range.start..selected.start], span.style);
+                        draw(
+                            &copied[selected.clone()],
+                            span.style.fg(Color::Black).bg(Color::Cyan),
+                        );
+                        draw(&copied[selected.end..range.end], span.style);
+                    } else {
+                        draw(&copied[range.clone()], span.style);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Timeline {
+    pub rows: Vec<Row>,
+    pub copied: String,
+}
+
+impl Timeline {
+    pub fn wrapped_spans(
+        &mut self,
+        runs: Vec<Run>,
+        width: usize,
+    ) -> impl Iterator<Item = Vec<Span>> + '_ {
+        let start = self.copied.len();
+        let runs: Vec<_> = runs
+            .into_iter()
+            .filter_map(|run| {
+                if run.text.is_empty() {
+                    return None;
+                }
+                let from = self.copied.len() - start;
+                self.copied.push_str(&run.text);
+                Some((from..self.copied.len() - start, run.style, run.link))
+            })
+            .collect();
+        let text = &self.copied[start..];
+        let mut first = 0;
+        WrappedRows::new(text, width).map(move |(range, width)| {
+            while first < runs.len() && runs[first].0.end <= range.start {
+                first += 1;
+            }
+            runs[first..]
+                .iter()
+                .take_while(|(run, _, _)| run.start < range.end)
+                .filter_map(|(run, style, link)| {
+                    let begin = run.start.max(range.start);
+                    let end = run.end.min(range.end);
+                    let width = if (begin..end) == range {
+                        width
+                    } else {
+                        text[begin..end].graphemes(true).map(grapheme_width).sum()
+                    };
+                    (width > 0).then(|| Span {
+                        text: SpanText::Copied(start + begin..start + end),
+                        width,
+                        style: *style,
+                        link: link.clone(),
+                    })
+                })
+                .collect()
+        })
+    }
+
+    pub fn line(&mut self, runs: Vec<Run>, width: usize, quotes: usize, background: Option<Color>) {
+        let quotes = quotes.min(width.saturating_sub(1) / 2);
+        let mut rows = std::mem::take(&mut self.rows);
+        for spans in self.wrapped_spans(runs, width.saturating_sub(quotes * 2)) {
+            let mut row = Row {
+                background,
+                ..Row::default()
+            };
+            if quotes == 0 {
+                row.spans = spans;
+            } else {
+                row.spans.push(decoration(
+                    &"│ ".repeat(quotes),
+                    Style::default().fg(Color::DarkGray),
+                ));
+                row.spans.extend(spans);
+            }
+            rows.push(row);
+        }
+        self.rows = rows;
+        self.copied.push('\n');
+    }
+
+    pub fn plain(&mut self, text: &str, width: usize, style: Style, background: Option<Color>) {
+        for line in text.split('\n') {
+            self.line(vec![Run::new(line, style)], width, 0, background);
+        }
+    }
+
+    pub fn ui(&mut self, text: &str, style: Style) {
+        self.rows.push(Row::new(vec![decoration(text, style)]));
+    }
+
+    pub fn gap(&mut self) {
+        if self.rows.last().is_some_and(|row| !row.spans.is_empty()) {
+            self.rows.push(Row::default());
+            self.copied.push('\n');
+        }
+    }
+
+    pub fn offset(&self, row: usize, col: usize) -> Option<Range<usize>> {
+        self.rows.get(row)?.nearest_text(col, &self.copied)
+    }
+
+    pub fn tool_toggle(&self, row: usize, col: usize) -> Option<ToolToggle> {
+        let (columns, toggle) = self.rows.get(row)?.tool_toggle.as_ref()?;
+        columns.contains(&col).then_some(*toggle)
+    }
+
+    pub fn link(&self, row: usize, col: usize) -> Option<&str> {
+        let mut end = 0;
+        for span in &self.rows.get(row)?.spans {
+            end += span.width;
+            if col < end {
+                return span.link.as_deref();
+            }
+        }
+        None
+    }
+}
+
+fn grapheme_width(grapheme: &str) -> usize {
+    if grapheme == "\t" {
+        4
+    } else {
+        grapheme.width()
+    }
+}
+
+pub struct WrappedRows<'a> {
+    text: &'a str,
+    width: usize,
+    start: Option<usize>,
+}
+
+impl<'a> WrappedRows<'a> {
+    pub fn new(text: &'a str, width: usize) -> Self {
+        Self {
+            text,
+            width: width.max(1),
+            start: Some(0),
+        }
+    }
+}
+
+impl Iterator for WrappedRows<'_> {
+    type Item = (Range<usize>, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.start?;
+        let mut columns = 0;
+        let mut split = None;
+        for (offset, grapheme) in self.text[start..].grapheme_indices(true) {
+            let width = grapheme_width(grapheme);
+            if columns > 0 && columns + width > self.width {
+                let (end, width) = split.unwrap_or((start + offset, columns));
+                self.start = Some(end);
+                return Some((start..end, width));
+            }
+            columns += width;
+            if grapheme.chars().all(char::is_whitespace) {
+                split = Some((start + offset + grapheme.len(), columns));
+            }
+        }
+        self.start = None;
+        Some((start..self.text.len(), columns))
+    }
+}
+
+pub fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect()
+}
