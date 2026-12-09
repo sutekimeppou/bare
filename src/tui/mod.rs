@@ -313,7 +313,7 @@ impl View {
                 result = async { self.recall_load.as_mut().unwrap().await }, if self.recall_load.is_some() => {
                     self.recall_load = None;
                     match result {
-                        Ok(images) => self.composer.images = images,
+                        Ok(images) => self.composer.set_images(images),
                         Err(_) => self.flash = Some("Could not load recalled attachments".into()),
                     }
                     if self.flash.as_deref() == Some("Loading recalled attachments…") {
@@ -398,7 +398,7 @@ impl View {
     }
 
     fn command_prefix(&self) -> Option<&str> {
-        let [line] = self.composer.input.lines() else {
+        let [line] = self.composer.lines() else {
             return None;
         };
         if !line.starts_with('/') {
@@ -632,7 +632,7 @@ impl View {
             (KeyCode::Esc, _) => self.stop(),
             (KeyCode::Char('c'), KeyModifiers::CONTROL) if key.kind == KeyEventKind::Repeat => {}
             (KeyCode::Char('c'), KeyModifiers::CONTROL) if self.copy_selection() => {}
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) if self.composer.input.is_empty() => {
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) if self.composer.is_empty() => {
                 return Ok(false);
             }
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
@@ -641,11 +641,11 @@ impl View {
             }
             (KeyCode::Char('v'), KeyModifiers::CONTROL) => self.paste_clipboard(),
             (KeyCode::Char('j'), KeyModifiers::CONTROL) if self.recall_load.is_none() => {
-                self.composer.input.insert_newline();
+                self.composer.insert_newline();
             }
             (KeyCode::Enter, KeyModifiers::NONE) => self.submit()?,
             (KeyCode::Enter, _) if self.recall_load.is_none() => {
-                self.composer.input.insert_newline();
+                self.composer.insert_newline();
             }
             (KeyCode::PageUp, _) => self.move_scroll(-(self.page as isize)),
             (KeyCode::PageDown, _) => self.move_scroll(self.page as isize),
@@ -659,7 +659,7 @@ impl View {
             _ if self.recall_load.is_some() => {}
             _ => {
                 self.flash = None;
-                if self.composer.input.input(key) {
+                if self.composer.input(key) {
                     self.recalled = None;
                     self.unsent = None;
                 }
@@ -1083,12 +1083,16 @@ impl View {
             self.attach(bytes);
         } else {
             self.composer
-                .input
                 .insert_str(clean(&text.replace("\r\n", "\n").replace('\r', "\n")));
         }
     }
 
     fn paste_clipboard(&mut self) {
+        if self.recall_load.is_some() {
+            self.flash = Some("Loading recalled attachments…".into());
+            return;
+        }
+
         match self.clipboard().and_then(attachments::paste_image) {
             Ok(Some(bytes)) => self.attach(Ok(bytes)),
             Ok(None) => match self
