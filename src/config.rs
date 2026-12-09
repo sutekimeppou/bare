@@ -70,7 +70,7 @@ impl Config {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct McpServer {
     #[serde(rename = "type")]
     pub transport: Option<String>,
@@ -89,7 +89,7 @@ pub struct McpServer {
     pub description: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpOAuth {
     pub client_id: Option<String>,

@@ -126,6 +126,7 @@ impl Agent {
     }
 
     pub async fn run(mut self, mut commands: UnboundedReceiver<Command>) {
+        self.mcp.start_connections();
         self.emit(Event::Skills(self.resources.skills().cloned().collect()));
 
         let mut deferred = None;
@@ -417,10 +418,12 @@ impl Agent {
         prompt.push_str("\n\n");
         prompt.push_str(self.system_prompt.trim_end());
         self.resources.append_instructions(&mut prompt);
+        self.mcp.append_server_instructions(&mut prompt);
         prompt
     }
 
     async fn request(&mut self) -> Result<Response> {
+        self.mcp.collect_connections().await;
         let error = match self.request_items(self.context.items()).await {
             Err(error) if error.is::<RejectedTranscript>() => error,
             result => return result,
