@@ -198,3 +198,16 @@ impl Screen {
         Ok(())
     }
 }
+
+pub fn paint_retained_row(
+    output: &mut impl std::io::Write,
+    area: Rect,
+    render: impl FnOnce(&mut Buffer),
+) -> io::Result<()> {
+    let mut row = Buffer::empty(area);
+    render(&mut row);
+    for cell in &mut row.content {
+        cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+    }
+    CrosstermBackend::new(output).draw(Buffer::empty(area).diff_iter(&row))
+}

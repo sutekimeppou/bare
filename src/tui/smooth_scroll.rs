@@ -32,6 +32,27 @@ struct Region {
     row: usize,
 }
 
+pub struct RetainedRow {
+    pub area: Rect,
+    pub row: usize,
+    aligned: i64,
+    position: i64,
+}
+
+impl RetainedRow {
+    pub fn refresh<W: Write>(
+        self,
+        output: &mut W,
+        draw: impl FnOnce(&mut W, Rect, usize) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // Bring the clipped row into the grid, then return to the exact same
+        // viewport. The opposite edge row is retained by Kitty.
+        scroll_to(output, self.aligned)?;
+        draw(output, self.area, self.row)?;
+        scroll_to(output, self.position)
+    }
+}
+
 struct Animation {
     target: i64,
     steps: VecDeque<WheelStep>,
@@ -190,6 +211,13 @@ impl SmoothScroll {
         }
     }
 
+    pub fn hold_position(&mut self) -> Option<usize> {
+        let position = self.region.as_ref()?.position;
+        self.reset_motion();
+        self.pixel_target = Some(position);
+        Some((position / self.cell_height) as usize)
+    }
+
     pub fn reset_motion(&mut self) {
         self.animation = None;
         self.pixel_target = None;
@@ -209,36 +237,29 @@ impl SmoothScroll {
         output: &mut impl Write,
         area: Rect,
         target: usize,
+        max_row: usize,
         enabled: bool,
         changed_from: Option<usize>,
-    ) -> io::Result<usize> {
+    ) -> io::Result<(usize, Option<RetainedRow>)> {
         let height = self.cell_height;
         let aligned = (target as i64).saturating_mul(height);
         if height == 0 || area.is_empty() || !enabled || aligned > i64::from(i32::MAX) {
             self.remove(output)?;
-            return Ok(target);
+            return Ok((target, None));
         }
 
-        // A jump or layout change replaces the region. Leave direct input at
-        // its exact offset until the viewport moves or a retained edge goes stale.
+        // Reset when the requested row changes or when the transcript shrinks
+        // past the current pixel position.
+        let max_position = (max_row as i64).saturating_mul(height);
         if self
             .pixel_target
-            .is_some_and(|position| position / height != target as i64)
+            .is_some_and(|position| position / height != target as i64 || position > max_position)
         {
             self.reset_motion();
         }
         let goal = self.pixel_target.unwrap_or(aligned);
         let restart = self.region.as_ref().is_none_or(|region| {
-            let retained = match region.position.cmp(&(region.row as i64 * height)) {
-                std::cmp::Ordering::Less => region.row.checked_sub(1),
-                std::cmp::Ordering::Greater => Some(region.row + usize::from(area.height)),
-                std::cmp::Ordering::Equal => None,
-            };
-            let stale_edge = changed_from
-                .zip(retained)
-                .is_some_and(|(first, edge)| first <= edge);
             region.area != area
-                || stale_edge
                 || (!self.is_animating() && region.position != goal)
                 || self
                     .animation
@@ -247,10 +268,9 @@ impl SmoothScroll {
         });
         if restart {
             self.reset_motion();
-            let goal = aligned;
             write!(
                 output,
-                "\x1b]2254;a=d:i=1:x={}:y={}:w={}:h={}:P={goal}\x1b\\",
+                "\x1b]2254;a=d:i=1:x={}:y={}:w={}:h={}:P={aligned}\x1b\\",
                 area.x + 1,
                 area.y + 1,
                 area.width,
@@ -258,13 +278,38 @@ impl SmoothScroll {
             )?;
             self.region = Some(Region {
                 area,
-                position: goal,
+                position: aligned,
                 row: target,
             });
-            return Ok(target);
+            return Ok((target, None));
         }
 
-        Ok(self.region.as_ref().unwrap().row)
+        let region = self.region.as_ref().unwrap();
+        let retained = changed_from.and_then(|first| {
+            let grid_position = region.row as i64 * height;
+            let (row, y, aligned) = if region.position < grid_position {
+                (
+                    region.row.checked_sub(1)?,
+                    area.top(),
+                    grid_position - height,
+                )
+            } else if region.position > grid_position {
+                (
+                    region.row + usize::from(area.height),
+                    area.bottom() - 1,
+                    grid_position + height,
+                )
+            } else {
+                return None;
+            };
+            (first <= row).then_some(RetainedRow {
+                area: Rect::new(area.x, y, area.width, 1),
+                row,
+                aligned,
+                position: region.position,
+            })
+        });
+        Ok((region.row, retained))
     }
 
     pub fn next_step(&mut self) -> Option<FrameStep> {
@@ -317,7 +362,7 @@ impl SmoothScroll {
     }
 
     pub fn apply_step(&mut self, output: &mut impl Write, step: FrameStep) -> io::Result<()> {
-        write!(output, "\x1b]2254;a=s:i=1:P={}\x1b\\", step.position)?;
+        scroll_to(output, step.position)?;
         let region = self.region.as_mut().unwrap();
         region.position = step.position;
         region.row = step.row;
@@ -334,6 +379,10 @@ impl SmoothScroll {
             self.animation = None;
         }
     }
+}
+
+fn scroll_to(output: &mut impl Write, position: i64) -> io::Result<()> {
+    write!(output, "\x1b]2254;a=s:i=1:P={position}\x1b\\")
 }
 
 fn read_probe(input: &io::Stdin, fds: &mut [PollFd<'_>]) -> io::Result<String> {

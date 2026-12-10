@@ -40,7 +40,7 @@ use uuid::Uuid;
 use self::composer::Composer;
 use self::highlight::Highlighter;
 use self::input::{Input, InputEvent, KittyInput};
-use self::screen::Screen;
+use self::screen::{Screen, paint_retained_row};
 use self::smooth_scroll::{FRAME_INTERVAL, SmoothScroll};
 use self::status::Status;
 use self::timeline::{Row, Timeline, ToolToggle, clean, decoration};
@@ -397,10 +397,9 @@ impl View {
                                 | MouseEventKind::Up(MouseButton::Left)
                                 | MouseEventKind::Drag(MouseButton::Left)
                         ) => {
-                            // Kitty reports the grid cell under the mouse, accounting for the
-                            // offset. Keep that grid row in place when selection begins.
-                            self.set_scroll_target(self.scroll);
-                            smooth_scroll.reset_motion();
+                            // Stop eased scrolling without moving the content under the pointer.
+                            let top = smooth_scroll.hold_position().unwrap_or(self.scroll);
+                            self.set_scroll_target(top);
                             dirty = true;
                         }
                         Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -415,7 +414,7 @@ impl View {
                         _ => {}
                     }
                     let previous_top = self.top;
-                    if !self.on_input(event, row_at_pointer)? { return Ok(Exit::Quit); }
+                    if !self.on_input(event, row_at_pointer, smooth_scroll)? { return Ok(Exit::Quit); }
                     if changes_selection {
                         self.selection_frame(terminal, previous_selection)?;
                     }
@@ -529,7 +528,12 @@ impl View {
         terminal.redraw_rows(area, |buffer| self.draw_chat(buffer, area, first + start))
     }
 
-    fn on_input(&mut self, event: Event, row_at_pointer: Option<usize>) -> Result<bool> {
+    fn on_input(
+        &mut self,
+        event: Event,
+        row_at_pointer: Option<usize>,
+        smooth_scroll: &mut SmoothScroll,
+    ) -> Result<bool> {
         let before = self.command_prefix().map(str::to_owned);
         let keep_running = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key)?,
@@ -540,7 +544,7 @@ impl View {
                 true
             }
             Event::Mouse(event) if self.overlay.is_none() && !self.resuming => {
-                self.mouse(event, row_at_pointer);
+                self.mouse(event, row_at_pointer, smooth_scroll);
                 true
             }
             _ => true,
@@ -1155,7 +1159,12 @@ impl View {
         self.set_scroll_target(self.scroll_target().saturating_add_signed(amount));
     }
 
-    fn mouse(&mut self, mouse: MouseEvent, row_at_pointer: Option<usize>) {
+    fn mouse(
+        &mut self,
+        mouse: MouseEvent,
+        row_at_pointer: Option<usize>,
+        smooth_scroll: &mut SmoothScroll,
+    ) {
         let in_chat = self.chat.contains((mouse.column, mouse.row).into());
         let column = usize::from(mouse.column.saturating_sub(self.chat.x));
         let mut row = row_at_pointer
@@ -1211,7 +1220,7 @@ impl View {
                         self.expanded_tools.insert(toggle);
                     }
                     self.drag = None;
-                    self.top = Some(self.scroll);
+                    self.top = Some(smooth_scroll.hold_position().unwrap_or(self.scroll));
                     let index = match toggle {
                         ToolToggle::Group(index)
                         | ToolToggle::Input(index)
@@ -1507,13 +1516,20 @@ impl View {
             .saturating_add(trailing_gap)
             .saturating_sub(usize::from(chat.height));
         self.page = usize::from(chat.height.saturating_sub(1).max(1));
-        self.scroll = smooth_scroll.prepare(
+        let (row, retained) = smooth_scroll.prepare(
             output,
             chat,
             self.scroll_target(),
+            self.max_scroll,
             self.max_scroll > 0 && self.overlay.is_none() && !self.resuming,
             changed_from,
         )?;
+        self.scroll = row;
+        if let Some(retained) = retained {
+            retained.refresh(output, |output, area, first| {
+                paint_retained_row(output, area, |buffer| self.draw_chat(buffer, area, first))
+            })?;
+        }
 
         self.draw_chat(frame.buffer_mut(), chat, self.scroll);
         let cursor = self.composer.draw(frame, input, self.overlay.is_none());
