@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use unicode_segmentation::UnicodeSegmentation;
@@ -97,13 +97,12 @@ impl Row {
 
     pub fn draw(
         &self,
-        frame: &mut Frame,
+        buffer: &mut Buffer,
         area: Rect,
         copied: &str,
         selection: Option<&Range<usize>>,
     ) {
         let mut x = area.x;
-        let buffer = frame.buffer_mut();
         if let Some(background) = self.background {
             buffer.set_style(area, Style::default().bg(background));
         }

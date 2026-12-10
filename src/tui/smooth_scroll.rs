@@ -1,0 +1,373 @@
+use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::os::fd::AsFd as _;
+use std::time::{Duration, Instant};
+
+use crossterm::terminal::window_size;
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::unistd::read;
+use ratatui::layout::Rect;
+
+use super::input::Wheel;
+
+const REMOVE: &[u8] = b"\x1b]2254;a=r:i=1\x1b\\";
+const WHEEL_EASE: Duration = Duration::from_millis(120);
+pub const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 120);
+
+#[derive(Default)]
+pub struct SmoothScroll {
+    supported: bool,
+    pub detailed_mouse: Option<bool>,
+    cell_height: i64,
+    region: Option<Region>,
+    animation: Option<Animation>,
+    pixel_target: Option<i64>,
+    wheel_remainder: i64,
+}
+
+struct Region {
+    area: Rect,
+    position: i64,
+    row: usize,
+}
+
+struct Animation {
+    target: i64,
+    steps: VecDeque<WheelStep>,
+}
+
+struct WheelStep {
+    start: Instant,
+    pixels: i64,
+}
+
+pub struct FrameStep {
+    position: i64,
+    pub row: usize,
+}
+
+impl SmoothScroll {
+    pub fn detect(output: &mut impl Write) -> io::Result<Self> {
+        // Keep the startup probe off other terminals and multiplexers. A Kitty
+        // terminal name alone does not imply support (older Kitty ignores OSC 2254).
+        if !std::env::var("TERM").is_ok_and(|term| term == "xterm-kitty") {
+            return Ok(Self::default());
+        }
+
+        let mut scroll = Self::default();
+        let input = io::stdin();
+        let mut fds = [PollFd::new(input.as_fd(), PollFlags::POLLIN)];
+        // Don't take over stdin if input is already waiting for Crossterm.
+        if poll(&mut fds, PollTimeout::ZERO)? != 0 {
+            return Ok(scroll);
+        }
+        output.write_all(b"\x1b]2254;a=q\x1b\\\x1b[16t\x1b[?5523$p\x1b[c")?;
+        output.flush()?;
+
+        let response = read_probe(&input, &mut fds)?;
+        scroll.supported = response.split('\x1b').any(|part| {
+            part.strip_prefix("]2254;a=q:n=")
+                .and_then(|n| n.trim_end_matches('\x07').parse::<u32>().ok())
+                .is_some_and(|n| n > 0)
+        });
+        if scroll.supported {
+            scroll.cell_height = response
+                .split('\x1b')
+                .find_map(|part| {
+                    let (height, _) = part.strip_prefix("[6;")?.split_once(';')?;
+                    height.parse::<u16>().ok().filter(|&height| height > 0)
+                })
+                .map_or(0, i64::from);
+            if scroll.cell_height > 0 {
+                scroll.detailed_mouse = response.split('\x1b').find_map(|part| match part {
+                    "[?5523;1$y" => Some(true),
+                    "[?5523;2$y" => Some(false),
+                    _ => None,
+                });
+            }
+        }
+        Ok(scroll)
+    }
+
+    pub fn resize(&mut self) {
+        if self.supported {
+            // Kitty sets the PTY's pixel height to the number of rows times the cell height.
+            if let Ok(size) = window_size()
+                && size.rows > 0
+                && size.height > 0
+                && size.height.is_multiple_of(size.rows)
+            {
+                self.cell_height = i64::from(size.height / size.rows);
+            }
+            self.region = None;
+            self.reset_motion();
+        }
+    }
+
+    pub fn animate_to(&mut self, row: usize) {
+        self.pixel_target = None;
+        self.animate_pixels((row as i64).saturating_mul(self.cell_height));
+    }
+
+    pub fn wheel(&mut self, wheel: Wheel, max_row: usize) -> Option<(usize, bool)> {
+        let region = self.region.as_ref()?;
+        let position = self.pixel_target.unwrap_or(region.position);
+        let (pixels, ease) = match wheel {
+            Wheel::Pixels(pixels) => {
+                self.wheel_remainder = 0;
+                (pixels, false)
+            }
+            Wheel::Ticks {
+                delta,
+                whole_clicks,
+            } => {
+                // One wheel click is 120 ticks. Carry fractions of a pixel
+                // forward so high-resolution wheels don't lose small deltas.
+                let scaled = delta * self.cell_height + self.wheel_remainder;
+                self.wheel_remainder = scaled % 120;
+                (scaled / 120, whole_clicks)
+            }
+        };
+        let max = ((max_row as i64).saturating_mul(self.cell_height)).min(i64::from(i32::MAX));
+        let target = (position + pixels).clamp(0, max);
+        if (target == 0 && self.wheel_remainder < 0) || (target == max && self.wheel_remainder > 0)
+        {
+            self.wheel_remainder = 0;
+        }
+        if target == position {
+            return None;
+        }
+
+        self.pixel_target = Some(target);
+        if ease {
+            self.animate_pixels(target);
+        } else {
+            self.animation = None;
+        }
+        Some(((target / self.cell_height) as usize, target == max))
+    }
+
+    pub fn row_at_pixel(&self, y: i64) -> Option<usize> {
+        let region = self.region.as_ref()?;
+        let y = y - i64::from(region.area.top()) * self.cell_height;
+        let height = i64::from(region.area.height) * self.cell_height;
+        (0..height)
+            .contains(&y)
+            .then(|| ((region.position + y) / self.cell_height) as usize)
+    }
+
+    fn animate_pixels(&mut self, target: i64) {
+        let Some(region) = &self.region else { return };
+        let previous = self
+            .animation
+            .as_ref()
+            .map_or(region.position, |animation| animation.target);
+        if target == previous {
+            return;
+        }
+
+        // Ease each wheel step independently. A new event adds motion without
+        // restarting a tween or changing the speed of steps already in flight.
+        let animation = self.animation.get_or_insert_with(|| Animation {
+            target: previous,
+            steps: VecDeque::new(),
+        });
+        animation.steps.push_back(WheelStep {
+            start: Instant::now(),
+            pixels: target - previous,
+        });
+        animation.target = target;
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.animation.is_some()
+    }
+
+    pub fn cancel_animation(&mut self) {
+        if self.animation.take().is_some() {
+            self.pixel_target = None;
+        }
+    }
+
+    pub fn reset_motion(&mut self) {
+        self.animation = None;
+        self.pixel_target = None;
+        self.wheel_remainder = 0;
+    }
+
+    pub fn remove(&mut self, output: &mut impl Write) -> io::Result<()> {
+        self.reset_motion();
+        if self.region.take().is_some() {
+            output.write_all(REMOVE)?;
+        }
+        Ok(())
+    }
+
+    pub fn prepare(
+        &mut self,
+        output: &mut impl Write,
+        area: Rect,
+        target: usize,
+        enabled: bool,
+        changed_from: Option<usize>,
+    ) -> io::Result<usize> {
+        let height = self.cell_height;
+        let aligned = (target as i64).saturating_mul(height);
+        if height == 0 || area.is_empty() || !enabled || aligned > i64::from(i32::MAX) {
+            self.remove(output)?;
+            return Ok(target);
+        }
+
+        // A jump or layout change replaces the region. Leave direct input at
+        // its exact offset until the viewport moves or a retained edge goes stale.
+        if self
+            .pixel_target
+            .is_some_and(|position| position / height != target as i64)
+        {
+            self.reset_motion();
+        }
+        let goal = self.pixel_target.unwrap_or(aligned);
+        let restart = self.region.as_ref().is_none_or(|region| {
+            let retained = match region.position.cmp(&(region.row as i64 * height)) {
+                std::cmp::Ordering::Less => region.row.checked_sub(1),
+                std::cmp::Ordering::Greater => Some(region.row + usize::from(area.height)),
+                std::cmp::Ordering::Equal => None,
+            };
+            let stale_edge = changed_from
+                .zip(retained)
+                .is_some_and(|(first, edge)| first <= edge);
+            region.area != area
+                || stale_edge
+                || (!self.is_animating() && region.position != goal)
+                || self
+                    .animation
+                    .as_ref()
+                    .is_some_and(|animation| animation.target != goal)
+        });
+        if restart {
+            self.reset_motion();
+            let goal = aligned;
+            write!(
+                output,
+                "\x1b]2254;a=d:i=1:x={}:y={}:w={}:h={}:P={goal}\x1b\\",
+                area.x + 1,
+                area.y + 1,
+                area.width,
+                area.height,
+            )?;
+            self.region = Some(Region {
+                area,
+                position: goal,
+                row: target,
+            });
+            return Ok(target);
+        }
+
+        Ok(self.region.as_ref().unwrap().row)
+    }
+
+    pub fn next_step(&mut self) -> Option<FrameStep> {
+        let region = self.region.as_ref()?;
+        let position = if let Some(animation) = &mut self.animation {
+            let now = Instant::now();
+            // Once all remaining motion is below half a pixel, no later
+            // frame can do useful work until another wheel step arrives.
+            let mut remaining_magnitude = 0.0;
+            let remaining = animation
+                .steps
+                .iter()
+                .map(|step| {
+                    let t = (1.0 - (now - step.start).as_secs_f64() / WHEEL_EASE.as_secs_f64())
+                        .max(0.0);
+                    // Start with some velocity and ease to rest. Pure cubic
+                    // ease-out moves too much on the first frame of one click.
+                    let remaining = step.pixels as f64 * t * t * (2.0 - t);
+                    remaining_magnitude += remaining.abs();
+                    remaining
+                })
+                .sum::<f64>();
+            while animation
+                .steps
+                .front()
+                .is_some_and(|step| now - step.start >= WHEEL_EASE)
+            {
+                animation.steps.pop_front();
+            }
+            if remaining_magnitude < 0.5 {
+                animation.steps.clear();
+            }
+            animation.target - remaining.round() as i64
+        } else {
+            self.pixel_target?
+        };
+        if position == region.position {
+            self.finish_animation();
+            return None;
+        }
+
+        // Kitty brings in the next row before the first pixel of that row is visible.
+        let height = self.cell_height;
+        let row = if position > region.position {
+            (position + height - 1) / height
+        } else {
+            position / height
+        } as usize;
+        Some(FrameStep { position, row })
+    }
+
+    pub fn apply_step(&mut self, output: &mut impl Write, step: FrameStep) -> io::Result<()> {
+        write!(output, "\x1b]2254;a=s:i=1:P={}\x1b\\", step.position)?;
+        let region = self.region.as_mut().unwrap();
+        region.position = step.position;
+        region.row = step.row;
+        self.finish_animation();
+        Ok(())
+    }
+
+    fn finish_animation(&mut self) {
+        if self
+            .animation
+            .as_ref()
+            .is_some_and(|animation| animation.steps.is_empty())
+        {
+            self.animation = None;
+        }
+    }
+}
+
+fn read_probe(input: &io::Stdin, fds: &mut [PollFd<'_>]) -> io::Result<String> {
+    let deadline = Instant::now() + Duration::from_millis(80);
+    let mut response = Vec::new();
+    let mut byte = [0];
+    while response.len() < 256 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let timeout = PollTimeout::try_from(remaining).unwrap_or(PollTimeout::ZERO);
+        match poll(fds, timeout) {
+            Ok(0) => break,
+            Err(Errno::EINTR) => continue,
+            result => {
+                result?;
+            }
+        }
+        match read(input, &mut byte) {
+            Ok(0) => break,
+            Ok(_) => response.push(byte[0]),
+            Err(Errno::EINTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+
+        // Primary device attributes is the last reply. Stop at its final byte
+        // rather than consuming another read's worth of keyboard input.
+        if byte[0] == b'c'
+            && let Some(start) = response.iter().rposition(|&ch| ch == 0x1b)
+            && response[start..].starts_with(b"\x1b[?")
+        {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&response).into_owned())
+}

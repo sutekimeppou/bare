@@ -1,30 +1,33 @@
 mod composer;
 mod highlight;
+mod input;
 mod markdown;
+mod screen;
+mod smooth_scroll;
 mod status;
 mod timeline;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::io::{stdin, stdout};
+use std::io::{self, Write as _, stdin, stdout};
 use std::ops::Range;
 use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use crossterm::cursor::Show;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
     EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
     MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
-use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
-use crossterm::{execute, queue};
-use futures_util::StreamExt as _;
+use crossterm::execute;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Text};
 use ratatui::widgets::{Block, Clear, Paragraph};
@@ -36,6 +39,9 @@ use uuid::Uuid;
 
 use self::composer::Composer;
 use self::highlight::Highlighter;
+use self::input::{Input, InputEvent, KittyInput};
+use self::screen::Screen;
+use self::smooth_scroll::{FRAME_INTERVAL, SmoothScroll};
 use self::status::Status;
 use self::timeline::{Row, Timeline, ToolToggle, clean, decoration};
 use crate::agent::{self, Command, Outcome, Steering};
@@ -55,17 +61,39 @@ enum Exit {
 
 pub async fn run(mut view: View, events: UnboundedReceiver<agent::Event>) -> Result<()> {
     let program_resume = ProgramResume::detect();
-    let mut terminal = ratatui::try_init()?;
+    let mut terminal = Screen::init()?;
+    let mut smooth_scroll = SmoothScroll::default();
+    let mut previous_mouse_mode = None;
     tokio::task::spawn_blocking(highlight::warm_python);
     let result = async {
+        smooth_scroll = SmoothScroll::detect(terminal.backend())?;
+        previous_mouse_mode = smooth_scroll.detailed_mouse;
+        let input = match previous_mouse_mode.and_then(|_| KittyInput::open().ok()) {
+            Some(input) => {
+                terminal.backend().write_all(b"\x1b[?5523h")?;
+                Input::Detailed(input)
+            }
+            None => {
+                if previous_mouse_mode == Some(true) {
+                    terminal.backend().write_all(b"\x1b[?5523l")?;
+                }
+                Input::Legacy(EventStream::new())
+            }
+        };
         execute!(
-            stdout(),
+            terminal.backend(),
             EnableBracketedPaste,
             EnableMouseCapture,
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )?;
-        view.run(&mut terminal, events, program_resume.as_ref())
-            .await
+        view.run(
+            &mut terminal,
+            events,
+            program_resume.as_ref(),
+            &mut smooth_scroll,
+            input,
+        )
+        .await
     }
     .await;
 
@@ -77,18 +105,27 @@ pub async fn run(mut view: View, events: UnboundedReceiver<agent::Event>) -> Res
     if matches!(result, Ok(Exit::Quit))
         && let Some(program_resume) = &program_resume
     {
-        program_resume.clear(terminal.backend_mut());
+        program_resume.clear(terminal.backend());
     }
 
+    let remove_region = smooth_scroll.remove(terminal.backend());
+    let restore_mouse_mode = match previous_mouse_mode {
+        Some(true) => terminal.backend().write_all(b"\x1b[?5523h"),
+        Some(false) => terminal.backend().write_all(b"\x1b[?5523l"),
+        None => Ok(()),
+    };
     let disable = execute!(
-        stdout(),
+        terminal.backend(),
         PopKeyboardEnhancementFlags,
         DisableBracketedPaste,
-        DisableMouseCapture
+        DisableMouseCapture,
+        Show
     );
     let restore = ratatui::try_restore();
     let clear = Status::Clear.write_to(&mut stdout());
     result?;
+    remove_region?;
+    restore_mouse_mode?;
     disable?;
     restore?;
     clear?;
@@ -275,26 +312,29 @@ impl View {
 
     async fn run(
         &mut self,
-        terminal: &mut ratatui::DefaultTerminal,
+        terminal: &mut Screen,
         mut events: UnboundedReceiver<agent::Event>,
         program_resume: Option<&ProgramResume>,
+        smooth_scroll: &mut SmoothScroll,
+        mut input: Input,
     ) -> Result<Exit> {
-        let mut input = EventStream::new();
         let mut hangup = signal(SignalKind::hangup())?;
         let mut terminal_check = tokio::time::interval(Duration::from_millis(250));
         terminal_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut redraw = tokio::time::interval(Duration::from_millis(33));
         redraw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut scroll_animation = tokio::time::interval(FRAME_INTERVAL);
+        scroll_animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dirty = true;
         let mut reported = None;
 
         if let Some(program_resume) = program_resume {
-            program_resume.report(terminal.backend_mut(), &self.info, &self.root);
+            program_resume.report(terminal.backend(), &self.info, &self.root);
         }
 
         loop {
             if reported != Some(self.status) {
-                self.status.write_to(terminal.backend_mut())?;
+                self.status.write_to(terminal.backend())?;
                 reported = Some(self.status);
             }
             tokio::select! {
@@ -306,18 +346,76 @@ impl View {
                     }
                 }
                 event = input.next() => {
-                    let Some(event) = event else { return Ok(Exit::Disconnected) };
-                    let event = event?;
+                    let Some(input) = event? else { return Ok(Exit::Disconnected) };
+                    let (event, row_at_pointer) = match input {
+                        InputEvent::Terminal(event) => (event, None),
+                        InputEvent::Mouse { event, pixel_y } => {
+                            (Event::Mouse(event), smooth_scroll.row_at_pixel(pixel_y))
+                        }
+                        InputEvent::Wheel(wheel) => {
+                            if !self.selecting && self.overlay.is_none() && !self.resuming {
+                                let was_animating = smooth_scroll.is_animating();
+                                if let Some((row, at_bottom)) = smooth_scroll.wheel(wheel, self.max_scroll) {
+                                    let top = (!at_bottom).then_some(row);
+                                    dirty |= self.top.is_some() != top.is_some();
+                                    self.top = top;
+                                    if !smooth_scroll.is_animating() {
+                                        self.scroll_frame(terminal, smooth_scroll)?;
+                                    } else if !was_animating {
+                                        scroll_animation.reset();
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    };
                     let immediate = match &event {
                         Event::Key(key) => key.kind != KeyEventKind::Release,
                         Event::Paste(_) | Event::Resize(_, _) => true,
                         _ => false,
                     };
-                    if !self.on_input(event)? { return Ok(Exit::Quit); }
+                    let wheel = matches!(&event, Event::Mouse(mouse) if matches!(
+                        mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    )) && !self.selecting && self.overlay.is_none() && !self.resuming;
+                    match &event {
+                        Event::Resize(_, _) => smooth_scroll.resize(),
+                        Event::Mouse(mouse) if smooth_scroll.is_animating() && matches!(
+                            mouse.kind,
+                            MouseEventKind::Down(MouseButton::Left)
+                                | MouseEventKind::Up(MouseButton::Left)
+                                | MouseEventKind::Drag(MouseButton::Left)
+                        ) => {
+                            // Kitty reports the grid cell under the mouse, accounting for the
+                            // offset. Keep that grid row in place when selection begins.
+                            self.set_scroll_target(self.scroll);
+                            smooth_scroll.reset_motion();
+                        }
+                        Event::Key(key) if key.kind != KeyEventKind::Release => {
+                            if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                                || (key.code == KeyCode::End && key.modifiers == KeyModifiers::CONTROL)
+                            {
+                                smooth_scroll.reset_motion();
+                            } else {
+                                smooth_scroll.cancel_animation();
+                            }
+                        }
+                        _ => {}
+                    }
+                    let previous_top = self.top;
+                    if !self.on_input(event, row_at_pointer)? { return Ok(Exit::Quit); }
+                    if wheel {
+                        let was_animating = smooth_scroll.is_animating();
+                        smooth_scroll.animate_to(self.scroll_target());
+                        if !was_animating && smooth_scroll.is_animating() {
+                            scroll_animation.reset();
+                        }
+                    }
                     if immediate {
-                        self.draw_frame(terminal)?;
+                        terminal.draw(|frame, output| self.draw(frame, smooth_scroll, output))?;
                         dirty = false;
-                    } else {
+                    } else if !wheel || (previous_top != self.top
+                        && (!smooth_scroll.is_animating() || previous_top.is_some() != self.top.is_some()))
+                    {
                         dirty = true;
                     }
                 }
@@ -325,7 +423,7 @@ impl View {
                     let previous_id = self.info.id;
                     self.on_agent(event.context("The agent stopped unexpectedly")?)?;
                     if self.info.id != previous_id && let Some(program_resume) = program_resume {
-                        program_resume.report(terminal.backend_mut(), &self.info, &self.root);
+                        program_resume.report(terminal.backend(), &self.info, &self.root);
                     }
                     dirty = true;
                 }
@@ -347,24 +445,38 @@ impl View {
                     }
                     dirty = true;
                 }
+                _ = scroll_animation.tick(), if smooth_scroll.is_animating() => {
+                    self.scroll_frame(terminal, smooth_scroll)?;
+                }
                 _ = redraw.tick(), if dirty => {
-                    self.draw_frame(terminal)?;
+                    terminal.draw(|frame, output| self.draw(frame, smooth_scroll, output))?;
                     dirty = false;
                 }
             }
         }
     }
 
-    fn draw_frame(&mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
-        queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
-        let drawn = terminal.draw(|frame| self.draw(frame)).map(|_| ());
-        let finished = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
-        drawn?;
-        finished?;
+    fn scroll_frame(
+        &mut self,
+        terminal: &mut Screen,
+        smooth_scroll: &mut SmoothScroll,
+    ) -> io::Result<()> {
+        let Some(step) = smooth_scroll.next_step() else {
+            return Ok(());
+        };
+        let row = step.row;
+        terminal.scroll(
+            self.chat,
+            self.scroll,
+            row,
+            |output| smooth_scroll.apply_step(output, step),
+            |buffer, area, first| self.draw_chat(buffer, area, first),
+        )?;
+        self.scroll = row;
         Ok(())
     }
 
-    fn on_input(&mut self, event: Event) -> Result<bool> {
+    fn on_input(&mut self, event: Event, row_at_pointer: Option<usize>) -> Result<bool> {
         let before = self.command_prefix().map(str::to_owned);
         let keep_running = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key)?,
@@ -375,7 +487,7 @@ impl View {
                 true
             }
             Event::Mouse(event) if self.overlay.is_none() && !self.resuming => {
-                self.mouse(event);
+                self.mouse(event, row_at_pointer);
                 true
             }
             _ => true,
@@ -978,18 +1090,23 @@ impl View {
         Ok(())
     }
 
-    fn move_scroll(&mut self, amount: isize) {
-        self.scroll = self
-            .scroll
-            .saturating_add_signed(amount)
-            .min(self.max_scroll);
-        self.top = (self.scroll < self.max_scroll).then_some(self.scroll);
+    fn scroll_target(&self) -> usize {
+        self.top.unwrap_or(self.max_scroll).min(self.max_scroll)
     }
 
-    fn mouse(&mut self, mouse: MouseEvent) {
+    fn set_scroll_target(&mut self, row: usize) {
+        self.top = (row < self.max_scroll).then_some(row);
+    }
+
+    fn move_scroll(&mut self, amount: isize) {
+        self.set_scroll_target(self.scroll_target().saturating_add_signed(amount));
+    }
+
+    fn mouse(&mut self, mouse: MouseEvent, row_at_pointer: Option<usize>) {
         let in_chat = self.chat.contains((mouse.column, mouse.row).into());
         let column = usize::from(mouse.column.saturating_sub(self.chat.x));
-        let mut row = self.scroll + usize::from(mouse.row.saturating_sub(self.chat.y));
+        let mut row = row_at_pointer
+            .unwrap_or_else(|| self.scroll + usize::from(mouse.row.saturating_sub(self.chat.y)));
         match mouse.kind {
             MouseEventKind::ScrollUp => self.move_scroll(-1),
             MouseEventKind::ScrollDown => self.move_scroll(1),
@@ -1018,10 +1135,10 @@ impl View {
                 }
                 if mouse.row >= self.chat.bottom() {
                     self.move_scroll(1);
-                    row = self.scroll + usize::from(self.chat.height.saturating_sub(1));
+                    row = self.scroll_target() + usize::from(self.chat.height.saturating_sub(1));
                 } else if mouse.row < self.chat.top() {
                     self.move_scroll(-1);
-                    row = self.scroll;
+                    row = self.scroll_target();
                 }
                 if let Some(drag) = &mut self.drag {
                     drag.moved |= drag.position != (row, column);
@@ -1244,7 +1361,12 @@ impl View {
         Ok(())
     }
 
-    fn draw(&mut self, frame: &mut Frame) {
+    fn draw(
+        &mut self,
+        frame: &mut Frame,
+        smooth_scroll: &mut SmoothScroll,
+        output: &mut impl io::Write,
+    ) -> io::Result<Option<Position>> {
         let area = frame.area();
         let input_height = self.composer.height(area.width);
         let gap = u16::from(area.height >= input_height + 3);
@@ -1279,7 +1401,18 @@ impl View {
         drop(pending);
         self.draw_command_menu(frame, menu, &matches);
 
-        if self.dirty_chat || chat.width != self.chat.width {
+        let rebuild = self.dirty_chat || chat.width != self.chat.width;
+        let changed_from = if rebuild {
+            Some(0)
+        } else if let Some(start) = self.relayout_from {
+            Some(start.rows)
+        } else if self.dirty_draft || self.draft_start.entry != self.history.len() {
+            Some(self.draft_start.rows)
+        } else {
+            None
+        };
+
+        if rebuild {
             self.timeline = Timeline::default();
             self.tool_groups.clear();
             self.relayout_from = None;
@@ -1315,23 +1448,33 @@ impl View {
             .rows
             .len()
             .saturating_sub(usize::from(chat.height));
-        self.scroll = self.top.unwrap_or(self.max_scroll).min(self.max_scroll);
         self.page = usize::from(chat.height.saturating_sub(1).max(1));
+        self.scroll = smooth_scroll.prepare(
+            output,
+            chat,
+            self.scroll_target(),
+            self.max_scroll > 0 && self.overlay.is_none() && !self.resuming,
+            changed_from,
+        )?;
 
-        let selection = self.drag.as_ref().and_then(Drag::range);
-        for (y, row) in (chat.top()..chat.bottom()).zip(self.timeline.rows.iter().skip(self.scroll))
-        {
-            row.draw(
-                frame,
-                Rect::new(chat.x, y, chat.width, 1),
-                &self.timeline.copied,
-                selection.as_ref(),
-            );
-        }
-        self.composer.draw(frame, input, self.overlay.is_none());
+        self.draw_chat(frame.buffer_mut(), chat, self.scroll);
+        let cursor = self.composer.draw(frame, input, self.overlay.is_none());
         draw_footer(frame, footer, self.status_line(), self.status);
         if let Some(overlay) = self.overlay {
             self.draw_overlay(frame, chat, overlay);
+        }
+        Ok(cursor)
+    }
+
+    fn draw_chat(&self, buffer: &mut Buffer, area: Rect, first: usize) {
+        let selection = self.drag.as_ref().and_then(Drag::range);
+        for (y, row) in (area.top()..area.bottom()).zip(self.timeline.rows.iter().skip(first)) {
+            row.draw(
+                buffer,
+                Rect::new(area.x, y, area.width, 1),
+                &self.timeline.copied,
+                selection.as_ref(),
+            );
         }
     }
 

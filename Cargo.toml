@@ -15,7 +15,7 @@ flate2 = "1"
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
-nix = { version = "0.31", features = ["poll", "process", "signal"] }
+nix = { version = "0.31", features = ["fs", "poll", "process", "signal", "term"] }
 open = "5"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
@@ -29,6 +29,8 @@ sha2 = "0.10"
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
+terminput = "0.5.16"
+terminput-crossterm = "0.4.12"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 shlex = "1"

@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::widgets::Widget;
 use ratatui_textarea::{CursorMove, DataCursor, Input, Key, TextArea, WrapMode};
@@ -227,9 +227,9 @@ impl Composer {
         self.input.screen_cursor().col >= usize::from(width)
     }
 
-    pub fn draw(&self, frame: &mut Frame, area: Rect, focused: bool) {
+    pub fn draw(&self, frame: &mut Frame, area: Rect, focused: bool) -> Option<Position> {
         if area.is_empty() {
-            return;
+            return None;
         }
         frame
             .buffer_mut()
@@ -262,10 +262,10 @@ impl Composer {
             }
         }
 
-        if focused {
+        focused.then(|| {
             let x = area.x + column as u16;
             let y = area.y + row.min(usize::from(area.height - 1)) as u16;
-            frame.set_cursor_position((x, y));
-        }
+            (x, y).into()
+        })
     }
 }
