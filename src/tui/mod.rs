@@ -1369,13 +1369,17 @@ impl View {
     ) -> io::Result<Option<Position>> {
         let area = frame.area();
         let input_height = self.composer.height(area.width);
-        let gap = u16::from(area.height >= input_height + 3);
+        let separator = u16::from(area.height >= input_height + 3);
+        let pending = self.steering.lock().unwrap();
+        // Without a steer, the separator is a trailing transcript row. It
+        // scrolls out with the latest messages without resizing the region.
+        let gap = if pending.is_empty() { 0 } else { separator };
+        let trailing_gap = usize::from(separator - gap);
         let matches = self.command_matches();
         let menu_height = area
             .height
-            .saturating_sub(input_height + gap + 2)
+            .saturating_sub(input_height + separator + 2)
             .min(matches.len().min(6) as u16);
-        let pending = self.steering.lock().unwrap();
         let steering_height = area
             .height
             .saturating_sub(input_height + gap + menu_height + 2)
@@ -1447,6 +1451,7 @@ impl View {
             .timeline
             .rows
             .len()
+            .saturating_add(trailing_gap)
             .saturating_sub(usize::from(chat.height));
         self.page = usize::from(chat.height.saturating_sub(1).max(1));
         self.scroll = smooth_scroll.prepare(
