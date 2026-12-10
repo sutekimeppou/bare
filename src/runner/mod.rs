@@ -1,10 +1,10 @@
 mod python;
 
 use std::collections::BTreeMap;
-use std::io;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
+use std::{fs, io};
 
 use anyhow::{Context, Result};
 use nix::sys::signal::{Signal, killpg};
@@ -16,13 +16,13 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
+use crate::attachments::{MAX_IMAGES, MAX_SOURCE_BYTES, data_url, read_file};
 use crate::mcp::{Bridge, Mcp};
 
 pub use self::python::{Cli as PythonCli, cli as python_cli};
 
 const WORKER: &str = include_str!("worker.py");
 const OUTPUT_LIMIT: usize = 24 * 1024;
-const IMAGE_LIMIT: u64 = 5 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(120);
 
 pub struct ToolResult {
@@ -84,6 +84,8 @@ pub async fn run(
         .args(["-I", "-u", "-c", WORKER])
         .arg(artifacts.path())
         .arg(bridge.as_ref().map_or(Path::new(""), Bridge::path))
+        .arg(MAX_SOURCE_BYTES.to_string())
+        .arg(MAX_IMAGES.to_string())
         .current_dir(cwd)
         .env_remove("OPENAI_API_KEY")
         .env_remove("OPENAI_ACCESS_TOKEN")
@@ -152,7 +154,12 @@ pub async fn run(
     let commands = tokio::fs::metadata(artifacts.path().join("commands"))
         .await
         .map_or(0, |file| file.len());
-    let images = load_images(artifacts.path(), &mut detail).await;
+    let (images, image_errors) = tokio::task::spawn_blocking(move || load_images(artifacts.path()))
+        .await
+        .unwrap_or_else(|_| (Vec::new(), vec!["Could not process tool images".into()]));
+    for error in image_errors {
+        append_line(&mut detail, &format!("[{error}]"));
+    }
     if !images.is_empty() {
         append_line(&mut detail, &format!("Attached {} image(s).", images.len()));
     }
@@ -214,28 +221,25 @@ async fn finish_capture(mut task: JoinHandle<String>) -> String {
     }
 }
 
-async fn load_images(dir: &Path, detail: &mut String) -> Vec<String> {
+fn load_images(dir: &Path) -> (Vec<String>, Vec<String>) {
     let mut images = Vec::new();
-    for index in 0..3 {
+    let mut errors = Vec::new();
+    for index in 0..MAX_IMAGES {
         let path = dir.join(format!("image-{index}"));
-        let Ok(metadata) = tokio::fs::symlink_metadata(&path).await else {
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
             break;
         };
-        if !metadata.is_file() || metadata.len() > IMAGE_LIMIT {
-            append_line(detail, "[Ignored an invalid image file]");
+        if !metadata.is_file() {
+            errors.push("Ignored an invalid image file".into());
             continue;
         }
 
-        let Ok(data) = tokio::fs::read(path).await else {
-            append_line(detail, "[Could not read an image file]");
-            continue;
-        };
-        match crate::attachments::data_url(&data) {
+        match read_file(&path).and_then(|bytes| data_url(&bytes)) {
             Ok(url) => images.push(url),
-            Err(error) => append_line(detail, &format!("[{error}]")),
+            Err(error) => errors.push(error.to_string()),
         }
     }
-    images
+    (images, errors)
 }
 
 fn append_line(text: &mut String, line: &str) {

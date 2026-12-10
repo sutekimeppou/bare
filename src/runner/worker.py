@@ -11,10 +11,11 @@ import sys
 from pathlib import Path
 
 OUTPUT_LIMIT = 24 * 1024
-IMAGE_LIMIT = 5 * 1024 * 1024
 artifacts = Path(sys.argv[1])
 image_count = 0
 mcp_socket = sys.argv[2]
+IMAGE_SOURCE_LIMIT = int(sys.argv[3])
+MAX_IMAGES = int(sys.argv[4])
 
 
 def text(value):
@@ -52,17 +53,17 @@ class _Discard:
 def image(path):
     """Attach a PNG, JPEG, WebP, or GIF file to the tool result."""
     global image_count
-    if image_count >= 3:
-        raise ValueError("At most three images per tool call")
+    if image_count >= MAX_IMAGES:
+        raise ValueError(f"At most {MAX_IMAGES} images per tool call")
 
     path = Path(path)
     if not path.is_file():
         raise ValueError("Pass a path to an image file")
 
     with path.open("rb") as source:
-        data = source.read(IMAGE_LIMIT + 1)
-    if len(data) > IMAGE_LIMIT:
-        raise ValueError("Images must be 5 MiB or smaller")
+        data = source.read(IMAGE_SOURCE_LIMIT + 1)
+    if len(data) > IMAGE_SOURCE_LIMIT:
+        raise ValueError(f"Source images must be {IMAGE_SOURCE_LIMIT // (1024 * 1024)} MiB or smaller")
 
     (artifacts / f"image-{image_count}").write_bytes(data)
     image_count += 1
