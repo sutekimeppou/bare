@@ -405,9 +405,13 @@ impl Agent {
         let prompt = format!(
             "The current working directory is {}. The user can see your replies and activity summaries. \
              Python is available for local work. Each Python call starts a fresh process.\n\n\
-             Your editable model context is {}. Edit its items to remove or shorten old context, keeping tool calls \
-             paired with their results. The next request uses the edit. To add an image, call image(path), or add \
-             an input_image part with a data URL to a user message's content array in the transcript.",
+             Your editable model context is {}. When you finish a phase of work and the transcript still contains \
+             superseded plans or tool output you no longer need, prune those items before starting the next phase. \
+             Keep enough context to resume: the user's requirements, decisions still in effect, evidence you'll \
+             rely on, and remaining work. Keep tool calls paired with their results. Bare uses the edited transcript \
+             on the next request.\n\n\
+             To add an image, call image(path), or add an input_image part with a data URL to a user message's \
+             content array in the transcript.",
             self.session.info.cwd.display(),
             self.context.path().display(),
         );
