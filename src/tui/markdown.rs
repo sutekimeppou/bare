@@ -1,9 +1,10 @@
 use std::rc::Rc;
 
-use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Style};
 use unicode_width::UnicodeWidthStr as _;
 
+use super::highlight::Highlighter;
 use super::timeline::{Row, Run, Span, Timeline, decoration};
 
 pub fn render(document: &mut Timeline, text: &str, columns: usize) {
@@ -17,7 +18,7 @@ pub fn render(document: &mut Timeline, text: &str, columns: usize) {
         table: None,
         line: Vec::new(),
         lists: Vec::new(),
-        in_code: false,
+        code: None,
     };
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -46,7 +47,12 @@ struct Renderer<'a> {
     table: Option<Table>,
     line: Vec<Run>,
     lists: Vec<Option<u64>>,
-    in_code: bool,
+    code: Option<CodeBlock>,
+}
+
+struct CodeBlock {
+    highlighter: Highlighter,
+    text: String,
 }
 
 impl Renderer<'_> {
@@ -58,13 +64,8 @@ impl Renderer<'_> {
             | Event::InlineMath(text)
             | Event::DisplayMath(text)
             | Event::InlineHtml(text) => {
-                if self.in_code {
-                    for line in text.split_inclusive('\n') {
-                        self.text(line.trim_end_matches('\n'), None);
-                        if line.ends_with('\n') {
-                            self.newline();
-                        }
-                    }
+                if let Some(code) = &mut self.code {
+                    code.text.push_str(&text);
                 } else {
                     self.text(&text, None);
                 }
@@ -102,10 +103,22 @@ impl Renderer<'_> {
                 self.quotes += 1;
                 self.style(Style::default().italic());
             }
-            Tag::CodeBlock(_) => {
+            Tag::CodeBlock(kind) => {
                 self.flush();
-                self.in_code = true;
-                self.style(code_style());
+                let language = match &kind {
+                    CodeBlockKind::Fenced(info) => info.split_whitespace().next(),
+                    CodeBlockKind::Indented => None,
+                };
+                let base = self
+                    .styles
+                    .last()
+                    .copied()
+                    .unwrap_or_default()
+                    .patch(code_style());
+                self.code = Some(CodeBlock {
+                    highlighter: Highlighter::new(language, base),
+                    text: String::new(),
+                });
             }
             Tag::List(first) => {
                 self.flush();
@@ -143,10 +156,19 @@ impl Renderer<'_> {
                     self.document.gap();
                 }
             }
-            TagEnd::Heading(_) | TagEnd::CodeBlock => {
+            TagEnd::Heading(_) => {
                 self.flush();
                 self.styles.pop();
-                self.in_code = false;
+                self.document.gap();
+            }
+            TagEnd::CodeBlock => {
+                if let Some(mut code) = self.code.take() {
+                    let text = code.text.replace('\t', "    ");
+                    for line in text.split_terminator('\n') {
+                        self.line = code.highlighter.line(line);
+                        self.newline();
+                    }
+                }
                 self.document.gap();
             }
             TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {

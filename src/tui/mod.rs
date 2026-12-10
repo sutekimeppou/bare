@@ -1,4 +1,5 @@
 mod composer;
+mod highlight;
 mod markdown;
 mod status;
 mod timeline;
@@ -34,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use self::composer::Composer;
+use self::highlight::Highlighter;
 use self::status::Status;
 use self::timeline::{Row, Timeline, ToolToggle, clean, decoration};
 use crate::agent::{self, Command, Outcome, Steering};
@@ -54,6 +56,7 @@ enum Exit {
 pub async fn run(mut view: View, events: UnboundedReceiver<agent::Event>) -> Result<()> {
     let program_resume = ProgramResume::detect();
     let mut terminal = ratatui::try_init()?;
+    tokio::task::spawn_blocking(highlight::warm_python);
     let result = async {
         execute!(
             stdout(),
@@ -1479,6 +1482,7 @@ impl View {
         detail: &str,
     ) {
         let input = ToolToggle::Input(index);
+        let saved = code.is_some();
         let code = clean(code.unwrap_or("Python input not saved"));
         let indent = 2.min(width.saturating_sub(1));
         if !expanded_tools.contains(&input) {
@@ -1492,12 +1496,19 @@ impl View {
             return;
         }
 
-        let code = if code.trim().is_empty() {
-            "(empty Python input)"
+        let (code, language) = if code.trim().is_empty() {
+            ("(empty Python input)", None)
         } else {
-            &code
+            (code.as_str(), saved.then_some("python"))
         };
-        tool_text(document, code, width, indent, Style::default(), input);
+        tool_text(
+            document,
+            code,
+            width,
+            indent,
+            Highlighter::new(language, Style::default()),
+            input,
+        );
 
         if detail.is_empty() {
             return;
@@ -1511,7 +1522,7 @@ impl View {
                 &clean(detail.strip_suffix('\n').unwrap_or(detail)),
                 width,
                 indent,
-                Style::default().dim(),
+                Highlighter::new(None, Style::default().dim()),
                 output,
             );
         } else {
@@ -1713,11 +1724,19 @@ fn tool_text(
     text: &str,
     width: usize,
     indent: usize,
-    style: Style,
+    mut highlighter: Highlighter,
     toggle: ToolToggle,
 ) {
     let first = document.rows.len();
-    document.plain(text, width.saturating_sub(indent), style, None);
+    for line in text.split('\n') {
+        document.line(
+            highlighter.line(line),
+            width.saturating_sub(indent),
+            0,
+            None,
+        );
+    }
+
     let padding = " ".repeat(indent);
     for row in &mut document.rows[first..] {
         row.spans.insert(0, decoration(&padding, Style::default()));
