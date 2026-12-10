@@ -1,17 +1,20 @@
 use std::ops::Range;
 
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
+use ratatui::widgets::Widget;
 use ratatui_textarea::{CursorMove, DataCursor, Input, Key, TextArea, WrapMode};
 
-use super::timeline::WrappedRows;
 use crate::attachments::{Image, MAX_IMAGES, Prompt, marker};
 
+const MAX_ROWS: u16 = 6;
 const BACKGROUND: Color = Color::Rgb(33, 33, 35);
 
 pub struct Composer {
     input: TextArea<'static>,
+    wrap_width: u16,
     images: Vec<Image>,
 }
 
@@ -34,6 +37,7 @@ impl Composer {
         input.move_cursor(CursorMove::End);
         Self {
             input,
+            wrap_width: 0,
             images: prompt.images,
         }
     }
@@ -193,14 +197,34 @@ impl Composer {
         moved
     }
 
-    pub fn height(&self, width: u16) -> u16 {
-        self.input
-            .lines()
-            .iter()
-            .flat_map(|line| WrappedRows::new(line, width.into()))
-            .take(6)
-            .count()
-            .max(1) as u16
+    pub fn height(&mut self, width: u16) -> u16 {
+        if width == 0 {
+            return 1;
+        }
+        if width != self.wrap_width {
+            // The textarea computes its wrap map on render. Prime it at the new
+            // width without painting so layout and drawing use the same rows.
+            let area = Rect::new(0, 0, width, MAX_ROWS);
+            (&self.input).render(area, &mut Buffer::empty(Rect::default()));
+            self.wrap_width = width;
+        }
+
+        let mut rows = 1;
+        let mut start = self.input.screen_to_data(0, 0);
+        for row in 1..MAX_ROWS {
+            let next = self.input.screen_to_data(row.into(), 0);
+            if next == start {
+                // screen_to_data clamps rows beyond the end to the last row.
+                break;
+            }
+            rows += 1;
+            start = next;
+        }
+        (rows + u16::from(self.needs_cursor_row(width))).min(MAX_ROWS)
+    }
+
+    fn needs_cursor_row(&self, width: u16) -> bool {
+        self.input.screen_cursor().col >= usize::from(width)
     }
 
     pub fn draw(&self, frame: &mut Frame, area: Rect, focused: bool) {
@@ -210,14 +234,36 @@ impl Composer {
         frame
             .buffer_mut()
             .set_style(area, Style::default().bg(BACKGROUND));
-        frame.render_widget(&self.input, area);
+
+        let extra_row = self.needs_cursor_row(area.width);
+        let text_area = Rect {
+            height: area.height - u16::from(extra_row),
+            ..area
+        };
+        if !text_area.is_empty() {
+            frame.render_widget(&self.input, text_area);
+        }
+
+        let cursor = self.input.screen_cursor();
+        let (top, _) = self.input.scroll_offset();
+        let mut row = cursor.row.saturating_sub(usize::from(top));
+        let column = if extra_row { 0 } else { cursor.col };
+        if extra_row && text_area.height > 0 {
+            row += 1;
+            // Open a blank row immediately after the caret's text row, even if
+            // there are more logical lines below it. Only the display changes.
+            let buffer = frame.buffer_mut();
+            for y in (area.y + row as u16..area.bottom() - 1).rev() {
+                let from = buffer.index_of(area.x, y);
+                let to = buffer.index_of(area.x, y + 1);
+                for offset in 0..usize::from(area.width) {
+                    buffer.content.swap(from + offset, to + offset);
+                }
+            }
+        }
 
         if focused {
-            let cursor = self.input.screen_cursor();
-            let (top, left) = self.input.scroll_offset();
-            let row = cursor.row.saturating_sub(usize::from(top));
-            let column = cursor.col.saturating_sub(usize::from(left));
-            let x = area.x + column.min(usize::from(area.width - 1)) as u16;
+            let x = area.x + column as u16;
             let y = area.y + row.min(usize::from(area.height - 1)) as u16;
             frame.set_cursor_position((x, y));
         }
