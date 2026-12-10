@@ -75,6 +75,7 @@ pub fn decoration(text: &str, style: Style) -> Span {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolToggle {
+    Work(usize),
     Group(usize),
     Input(usize),
     Output(usize),
@@ -84,6 +85,7 @@ pub enum ToolToggle {
 pub struct Row {
     pub spans: Vec<Span>,
     pub background: Option<Color>,
+    pub rail_toggle: Option<(Range<usize>, ToolToggle)>,
     pub tool_toggle: Option<(Range<usize>, ToolToggle)>,
 }
 
@@ -298,7 +300,13 @@ impl Timeline {
     }
 
     pub fn tool_toggle(&self, row: usize, col: usize) -> Option<ToolToggle> {
-        let (columns, toggle) = self.rows.get(row)?.tool_toggle.as_ref()?;
+        let row = self.rows.get(row)?;
+        if let Some((columns, toggle)) = &row.rail_toggle
+            && columns.contains(&col)
+        {
+            return Some(*toggle);
+        }
+        let (columns, toggle) = row.tool_toggle.as_ref()?;
         columns.contains(&col).then_some(*toggle)
     }
 

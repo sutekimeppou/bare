@@ -47,9 +47,9 @@ use self::timeline::{Row, Timeline, ToolToggle, clean, decoration};
 use crate::agent::{self, Command, Outcome, Steering};
 use crate::attachments::{self, Image, Prompt};
 use crate::commands::{Builtin, CommandItem, menu_items};
-use crate::openai::{Model, ReasoningLevel};
+use crate::openai::{MessagePhase, Model, ReasoningLevel};
 use crate::program_resume::ProgramResume;
-use crate::session::{Entry, SavedChat, Session, SessionInfo, SessionUsage};
+use crate::session::{Entry, SavedChat, Session, SessionInfo, SessionUsage, is_commentary};
 
 const HIGHLIGHT_BACKGROUND: Color = Color::Rgb(38, 37, 39);
 const DOUBLE_ESCAPE: Duration = Duration::from_millis(500);
@@ -218,6 +218,7 @@ pub struct View {
     history: Vec<Entry>,
     prompt_entries: Vec<usize>,
     draft: String,
+    draft_phase: Option<MessagePhase>,
     composer: Composer,
     recalled: Option<usize>,
     recall_load: Option<JoinHandle<Vec<Image>>>,
@@ -238,11 +239,12 @@ pub struct View {
     selecting: bool,
     pressed_tool: Option<(usize, usize, ToolToggle)>,
     expanded_tools: HashSet<ToolToggle>,
+    collapsed_work: HashSet<usize>,
     timeline: Timeline,
     dirty_chat: bool,
     dirty_draft: bool,
     draft_start: ChatPosition,
-    tool_groups: Vec<ChatPosition>,
+    work_blocks: Vec<ChatPosition>,
     relayout_from: Option<ChatPosition>,
     chat: Rect,
     top: Option<usize>,
@@ -278,6 +280,7 @@ impl View {
             usage,
             commands,
             draft: String::new(),
+            draft_phase: None,
             composer: Composer::default(),
             recalled: None,
             recall_load: None,
@@ -296,11 +299,12 @@ impl View {
             selecting: false,
             pressed_tool: None,
             expanded_tools: HashSet::new(),
+            collapsed_work: HashSet::new(),
             timeline: Timeline::default(),
             dirty_chat: true,
             dirty_draft: false,
             draft_start: ChatPosition::default(),
-            tool_groups: Vec::new(),
+            work_blocks: Vec::new(),
             relayout_from: None,
             chat: Rect::default(),
             top: None,
@@ -1050,20 +1054,74 @@ impl View {
             agent::Event::Skills(skills) => self.command_items = menu_items(skills),
             agent::Event::Models(models) => self.models = models,
             agent::Event::Entry(entry) => {
+                let settles = matches!(
+                    entry,
+                    Entry::User { .. }
+                        | Entry::Assistant {
+                            commentary: false,
+                            ..
+                        }
+                );
+                if settles {
+                    self.settle_trailing_work();
+                }
                 if matches!(entry, Entry::Assistant { .. }) {
                     self.draft.clear();
+                    self.draft_phase = None;
                 }
                 if matches!(entry, Entry::User { .. }) {
                     self.prompt_entries.push(self.history.len());
                 }
                 self.history.push(entry);
             }
+            agent::Event::MessageStarted(phase) => {
+                if phase == Some(MessagePhase::FinalAnswer) {
+                    if self.draft_phase != Some(MessagePhase::FinalAnswer) {
+                        self.settle_trailing_work();
+                        self.draft.clear();
+                        self.draft_phase = phase;
+                        self.dirty_draft = true;
+                    }
+                } else if phase == Some(MessagePhase::Commentary) {
+                    if !self.draft.is_empty() && self.draft_phase == Some(MessagePhase::Commentary)
+                    {
+                        self.draft.push_str("\n\n");
+                        self.dirty_draft = true;
+                    } else if self.draft_phase != Some(MessagePhase::Commentary) {
+                        if self.draft_phase == Some(MessagePhase::FinalAnswer) {
+                            self.relayout_trailing_work();
+                        }
+                        self.draft.clear();
+                        self.draft_phase = phase;
+                        self.dirty_draft = true;
+                    }
+                } else if self.draft.is_empty() {
+                    if self.draft_phase == Some(MessagePhase::FinalAnswer) {
+                        self.relayout_trailing_work();
+                    }
+                    self.draft_phase = None;
+                }
+            }
             agent::Event::Delta(text) => {
+                let was_empty = self.draft.is_empty();
                 self.draft.push_str(&text);
+                if was_empty
+                    && !self.draft.is_empty()
+                    && self.draft_phase == Some(MessagePhase::Commentary)
+                {
+                    self.relayout_trailing_work();
+                }
                 self.dirty_draft = true;
             }
             agent::Event::ClearDraft => {
+                let had_commentary =
+                    self.draft_phase == Some(MessagePhase::Commentary) && !self.draft.is_empty();
+                let was_final = self.draft_phase == Some(MessagePhase::FinalAnswer);
                 self.draft.clear();
+                self.draft_phase = None;
+                if had_commentary || was_final {
+                    self.relayout_trailing_work();
+                }
                 self.dirty_draft = true;
             }
             agent::Event::Status(status) => {
@@ -1124,7 +1182,9 @@ impl View {
                 self.selecting = false;
                 self.pressed_tool = None;
                 self.expanded_tools.clear();
+                self.collapsed_work.clear();
                 self.draft.clear();
+                self.draft_phase = None;
                 self.dirty_chat = true;
                 self.flash = rewound.rebuilt_context.then(|| {
                     "Rebuilt context from earlier chat messages; tool results omitted".into()
@@ -1177,7 +1237,10 @@ impl View {
                 self.selecting = false;
                 self.flash = None;
                 self.pressed_tool = None;
-                if in_chat && let Some(toggle) = self.timeline.tool_toggle(row, column) {
+                if in_chat
+                    && self.timeline.link(row, column).is_none()
+                    && let Some(toggle) = self.timeline.tool_toggle(row, column)
+                {
                     self.pressed_tool = Some((row, column, toggle));
                 }
                 if in_chat && let Some(offset) = self.timeline.offset(row, column) {
@@ -1216,27 +1279,54 @@ impl View {
                     && (pressed_row, pressed_column) == (row, column)
                     && self.timeline.tool_toggle(row, column) == Some(toggle)
                 {
-                    if !self.expanded_tools.remove(&toggle) {
-                        self.expanded_tools.insert(toggle);
+                    match toggle {
+                        ToolToggle::Work(work_start) => {
+                            if work_start == self.history.len() {
+                                if !self.collapsed_work.remove(&work_start) {
+                                    self.collapsed_work.insert(work_start);
+                                }
+                                self.dirty_draft = true;
+                            } else {
+                                let end = work_block_end(&self.history, work_start);
+                                if self.work_is_unsettled(end) {
+                                    if !self.collapsed_work.remove(&work_start) {
+                                        self.collapsed_work.insert(work_start);
+                                        self.expanded_tools.remove(&ToolToggle::Work(work_start));
+                                    }
+                                } else if !self.expanded_tools.remove(&ToolToggle::Work(work_start))
+                                {
+                                    self.expanded_tools.insert(ToolToggle::Work(work_start));
+                                }
+                            }
+                        }
+                        ToolToggle::Group(index)
+                        | ToolToggle::Input(index)
+                        | ToolToggle::Output(index) => {
+                            let opened = if self.expanded_tools.remove(&toggle) {
+                                false
+                            } else {
+                                self.expanded_tools.insert(toggle);
+                                true
+                            };
+                            if opened
+                                && let Some(block) = self.work_block_containing(index)
+                                && self
+                                    .work_is_unsettled(work_block_end(&self.history, block.entry))
+                            {
+                                self.expanded_tools.insert(ToolToggle::Work(block.entry));
+                            }
+                        }
                     }
                     self.drag = None;
                     self.top = Some(smooth_scroll.hold_position().unwrap_or(self.scroll));
                     let index = match toggle {
-                        ToolToggle::Group(index)
+                        ToolToggle::Work(index)
+                        | ToolToggle::Group(index)
                         | ToolToggle::Input(index)
                         | ToolToggle::Output(index) => index,
                     };
-                    let position = self
-                        .tool_groups
-                        .partition_point(|group| group.entry <= index);
-                    if let Some(group) = position
-                        .checked_sub(1)
-                        .and_then(|index| self.tool_groups.get(index))
-                        && self
-                            .relayout_from
-                            .is_none_or(|start| group.entry < start.entry)
-                    {
-                        self.relayout_from = Some(*group);
+                    if let Some(block) = self.work_block_containing(index) {
+                        self.queue_relayout(block);
                     }
                 } else if selecting && self.drag.as_ref().is_some_and(|drag| drag.moved) {
                     self.copy_selection();
@@ -1468,44 +1558,23 @@ impl View {
         self.draw_command_menu(frame, menu, &matches);
 
         let rebuild = self.dirty_chat || chat.width != self.chat.width;
-        let changed_from = if rebuild {
-            Some(0)
-        } else if let Some(start) = self.relayout_from {
-            Some(start.rows)
-        } else if self.dirty_draft || self.draft_start.entry != self.history.len() {
-            Some(self.draft_start.rows)
-        } else {
-            None
-        };
-
+        let mut changed_from = None;
         if rebuild {
             self.timeline = Timeline::default();
-            self.tool_groups.clear();
+            self.work_blocks.clear();
             self.relayout_from = None;
             self.draft_start = ChatPosition::default();
             self.update_chat(chat.width.into());
             self.dirty_chat = false;
+            changed_from = Some(0);
         } else if self.relayout_from.is_some() || self.draft_start.entry != self.history.len() {
-            self.update_chat(chat.width.into());
+            changed_from = Some(self.update_chat(chat.width.into()));
         }
         if self.dirty_draft {
-            self.draft_start.truncate(&mut self.timeline);
-            // shortcut: only the latest part is shown until the complete reply is committed.
-            const PREVIEW_BYTES: usize = 16 * 1024;
-            let start = self
-                .draft
-                .ceil_char_boundary(self.draft.len().saturating_sub(PREVIEW_BYTES));
-            if start != 0 {
-                self.timeline.ui(
-                    "… Showing the latest part of the streaming reply",
-                    Style::default().dim(),
-                );
-            }
-            markdown::render(
-                &mut self.timeline,
-                &clean(&self.draft[start..]),
-                chat.width.into(),
+            changed_from = Some(
+                changed_from.map_or(self.draft_start.rows, |row| row.min(self.draft_start.rows)),
             );
+            self.render_draft(chat.width.into());
             self.dirty_draft = false;
         }
         self.chat = chat;
@@ -1598,79 +1667,300 @@ impl View {
         }
     }
 
-    fn update_chat(&mut self, width: usize) {
+    fn queue_relayout(&mut self, block: ChatPosition) {
+        if self
+            .relayout_from
+            .is_none_or(|start| block.entry < start.entry)
+        {
+            self.relayout_from = Some(block);
+        }
+    }
+
+    fn work_block_containing(&self, index: usize) -> Option<ChatPosition> {
+        let position = self
+            .work_blocks
+            .partition_point(|block| block.entry <= index);
+        let block = *position
+            .checked_sub(1)
+            .and_then(|pos| self.work_blocks.get(pos))?;
+        (index < work_block_end(&self.history, block.entry)).then_some(block)
+    }
+
+    fn work_is_unsettled(&self, end: usize) -> bool {
+        self.draft_phase != Some(MessagePhase::FinalAnswer)
+            && self.history[end..]
+                .iter()
+                .all(|entry| matches!(entry, Entry::Notice { .. }))
+    }
+
+    fn is_work_open(&self, start: usize, unsettled: bool) -> bool {
+        if unsettled {
+            !self.collapsed_work.contains(&start)
+        } else {
+            self.expanded_tools.contains(&ToolToggle::Work(start))
+        }
+    }
+
+    fn work_message_count(&self, start: usize, end: usize) -> usize {
+        let live_commentary = end == self.history.len()
+            && self.draft_phase == Some(MessagePhase::Commentary)
+            && !self.draft.is_empty();
+        commentary_count(&self.history, start, end) + usize::from(live_commentary)
+    }
+
+    fn relayout_trailing_work(&mut self) {
+        if let Some(block) = self.work_blocks.last().copied() {
+            let end = work_block_end(&self.history, block.entry);
+            if self.history[end..]
+                .iter()
+                .all(|entry| matches!(entry, Entry::Notice { .. }))
+            {
+                self.queue_relayout(block);
+            }
+        }
+    }
+
+    fn settle_trailing_work(&mut self) {
+        let Some(block) = self.work_blocks.last().copied() else {
+            return;
+        };
+        let end = work_block_end(&self.history, block.entry);
+        if !self.work_is_unsettled(end) {
+            return;
+        }
+        if self.work_message_count(block.entry, end) > 0 && self.is_work_open(block.entry, true) {
+            let block_end_row = if self.draft_phase == Some(MessagePhase::Commentary) {
+                self.timeline.rows.len()
+            } else {
+                self.draft_start.rows
+            };
+            let viewport_end = self.scroll.saturating_add(usize::from(self.chat.height));
+            if self.top.is_some() && block.rows < viewport_end && block_end_row > self.scroll {
+                self.expanded_tools.insert(ToolToggle::Work(block.entry));
+            }
+        }
+        self.queue_relayout(block);
+    }
+
+    fn render_draft(&mut self, width: usize) {
+        self.draft_start.truncate(&mut self.timeline);
+        if self.draft.is_empty() {
+            return;
+        }
+
+        // shortcut: only the latest part is shown until the complete reply is committed.
+        const PREVIEW_BYTES: usize = 16 * 1024;
+        let start = self
+            .draft
+            .ceil_char_boundary(self.draft.len().saturating_sub(PREVIEW_BYTES));
+
+        if self.draft_phase == Some(MessagePhase::Commentary) {
+            let trailing =
+                self.work_blocks.last().copied().filter(|block| {
+                    work_block_end(&self.history, block.entry) == self.history.len()
+                });
+            let work_start = trailing.map_or(self.history.len(), |block| block.entry);
+            let toggle = ToolToggle::Work(work_start);
+            if !self.is_work_open(work_start, true) {
+                if trailing.is_none() {
+                    let first = self.timeline.rows.len();
+                    tool_label(&mut self.timeline, "Commentary", toggle);
+                    apply_indent(&mut self.timeline, first, width);
+                }
+                return;
+            }
+
+            let first = self.timeline.rows.len();
+            let rail_width = if width >= 3 { 2 } else { 0 };
+            let inner_width = width.saturating_sub(rail_width).max(1);
+            if trailing.is_some() {
+                self.timeline.gap();
+            }
+            if start != 0 {
+                self.timeline.ui(
+                    "… Showing the latest part of the streaming reply",
+                    Style::default().dim(),
+                );
+            }
+            markdown::render(
+                &mut self.timeline,
+                &clean(&self.draft[start..]),
+                inner_width,
+            );
+            for row in &mut self.timeline.rows[first..] {
+                row.tool_toggle = Some((0..inner_width, toggle));
+            }
+            apply_rail(&mut self.timeline, first, width, toggle);
+            return;
+        }
+
+        if start != 0 {
+            self.timeline.ui(
+                "… Showing the latest part of the streaming reply",
+                Style::default().dim(),
+            );
+        }
+        markdown::render(&mut self.timeline, &clean(&self.draft[start..]), width);
+    }
+
+    fn update_chat(&mut self, width: usize) -> usize {
         let mut start = self.relayout_from.take().unwrap_or(self.draft_start);
         if start.entry == self.draft_start.entry
-            && self
-                .history
-                .get(start.entry)
-                .is_some_and(is_grouped_activity)
-            && start
-                .entry
-                .checked_sub(1)
-                .is_some_and(|index| self.history.get(index).is_some_and(is_grouped_activity))
-            && let Some(group) = self.tool_groups.last()
+            && let Some(block) = self.work_blocks.last().copied()
         {
-            start = *group;
+            let prev_end = work_block_end(&self.history[..start.entry], block.entry);
+            let was_trailing = self.history[prev_end..start.entry]
+                .iter()
+                .all(|entry| matches!(entry, Entry::Notice { .. }));
+            if was_trailing {
+                start = block;
+            }
         }
+        let changed_from = start.rows;
         start.truncate(&mut self.timeline);
-        self.tool_groups.truncate(
-            self.tool_groups
-                .partition_point(|group| group.entry < start.entry),
+        self.work_blocks.truncate(
+            self.work_blocks
+                .partition_point(|block| block.entry < start.entry),
         );
 
-        let document = &mut self.timeline;
-        let mut history = self.history.iter().enumerate().skip(start.entry).peekable();
-        while let Some((index, entry)) = history.next() {
-            match entry {
+        let mut index = start.entry;
+        while index < self.history.len() {
+            if is_work_start(&self.history, index) {
+                self.work_blocks
+                    .push(ChatPosition::at_end(index, &self.timeline));
+                let end = work_block_end(&self.history, index);
+                let messages = self.work_message_count(index, end);
+                let unsettled = self.work_is_unsettled(end);
+                let open = self.is_work_open(index, unsettled);
+                Self::draw_work_block(
+                    &self.expanded_tools,
+                    &mut self.timeline,
+                    width,
+                    index,
+                    &self.history,
+                    end,
+                    messages,
+                    open,
+                );
+                index = end;
+                continue;
+            }
+
+            match &self.history[index] {
                 Entry::User { text, .. } => {
-                    if document
+                    if self
+                        .timeline
                         .rows
                         .last()
                         .is_some_and(|row| !row.spans.is_empty())
                     {
-                        document.rows.push(Row::default());
+                        self.timeline.rows.push(Row::default());
                     }
-                    document.plain(
+                    self.timeline.plain(
                         &clean(text),
                         width,
                         Style::default().fg(Color::White),
                         Some(HIGHLIGHT_BACKGROUND),
                     );
                 }
-                Entry::Assistant { text } => {
-                    markdown::render(document, &clean(text), width);
+                Entry::Assistant { text, .. } => {
+                    markdown::render(&mut self.timeline, &clean(text), width);
                 }
                 Entry::Rewind { .. } => {}
-                Entry::Notice { text } if transcript_edit(text).is_none() => {
-                    document.ui(&clean(text).replace('\n', " "), Style::default().dim());
+                Entry::Notice { text } => {
+                    self.timeline
+                        .ui(&clean(text).replace('\n', " "), Style::default().dim());
                 }
-                Entry::Activity { .. } | Entry::Notice { .. } => {
-                    self.tool_groups.push(ChatPosition::at_end(index, document));
-                    while history
-                        .peek()
-                        .is_some_and(|(_, entry)| is_grouped_activity(entry))
-                    {
-                        history.next();
-                    }
-                    let end = history
-                        .peek()
-                        .map_or(self.history.len(), |(index, _)| *index);
-                    Self::draw_tool_group(
-                        &self.expanded_tools,
-                        document,
-                        width,
-                        index,
-                        &self.history[index..end],
-                    );
-                }
+                Entry::Activity { .. } => unreachable!(),
             }
+            index += 1;
         }
-        self.draft_start = ChatPosition::at_end(self.history.len(), document);
+        self.draft_start = ChatPosition::at_end(self.history.len(), &self.timeline);
         self.dirty_draft = true;
+        changed_from
     }
 
-    fn draw_tool_group(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_work_block(
+        expanded_tools: &HashSet<ToolToggle>,
+        document: &mut Timeline,
+        width: usize,
+        start: usize,
+        history: &[Entry],
+        end: usize,
+        messages: usize,
+        open: bool,
+    ) {
+        if messages == 0 {
+            let first = document.rows.len();
+            let inner_width = width.saturating_sub(if width >= 3 { 2 } else { 0 }).max(1);
+            Self::draw_tool_stretch(
+                expanded_tools,
+                document,
+                inner_width,
+                start,
+                &history[start..end],
+            );
+            apply_indent(document, first, width);
+            return;
+        }
+
+        let work_toggle = ToolToggle::Work(start);
+        if !open {
+            let first = document.rows.len();
+            tool_label(document, &work_summary(&history[start..end]), work_toggle);
+            apply_indent(document, first, width);
+            return;
+        }
+
+        let first = document.rows.len();
+        let rail_width = if width >= 3 { 2 } else { 0 };
+        let inner_width = width.saturating_sub(rail_width).max(1);
+        let mut index = start;
+        let mut has_segment = false;
+        while index < end {
+            if is_commentary(history, index) {
+                let Entry::Assistant { text, .. } = &history[index] else {
+                    unreachable!()
+                };
+                let text = clean(text);
+                if !text.trim().is_empty() {
+                    let commentary_first = document.rows.len();
+                    if has_segment {
+                        document.gap();
+                    }
+                    markdown::render(document, &text, inner_width);
+                    for row in &mut document.rows[commentary_first..] {
+                        row.tool_toggle = Some((0..inner_width, work_toggle));
+                    }
+                    has_segment = true;
+                }
+                index += 1;
+            } else if is_grouped_activity(&history[index]) {
+                let stretch_start = index;
+                while index < end && is_grouped_activity(&history[index]) {
+                    index += 1;
+                }
+                Self::draw_tool_stretch(
+                    expanded_tools,
+                    document,
+                    inner_width,
+                    stretch_start,
+                    &history[stretch_start..index],
+                );
+                has_segment = true;
+            } else if let Entry::Notice { text } = &history[index] {
+                document.ui(&clean(text).replace('\n', " "), Style::default().dim());
+                has_segment = true;
+                index += 1;
+            } else {
+                index += 1;
+            }
+        }
+        apply_rail(document, first, width, work_toggle);
+    }
+
+    fn draw_tool_stretch(
         expanded_tools: &HashSet<ToolToggle>,
         document: &mut Timeline,
         width: usize,
@@ -1680,6 +1970,19 @@ impl View {
         let group = ToolToggle::Group(start);
         tool_label(document, &activity_summary(entries), group);
         if !expanded_tools.contains(&group) {
+            return;
+        }
+
+        if let [Entry::Activity { detail, code, .. }] = entries {
+            Self::draw_expanded_tool(
+                expanded_tools,
+                document,
+                width,
+                start,
+                code.as_deref(),
+                detail,
+                group,
+            );
             return;
         }
 
@@ -1710,10 +2013,9 @@ impl View {
         detail: &str,
     ) {
         let input = ToolToggle::Input(index);
-        let saved = code.is_some();
-        let code = clean(code.unwrap_or("Python input not saved"));
-        let indent = 2.min(width.saturating_sub(1));
         if !expanded_tools.contains(&input) {
+            let code = clean(code.unwrap_or("Python input not saved"));
+            let indent = 2.min(width.saturating_sub(1));
             let preview = code.split_whitespace().collect::<Vec<_>>().join(" ");
             let preview = if preview.is_empty() {
                 "(empty Python input)"
@@ -1724,6 +2026,21 @@ impl View {
             return;
         }
 
+        Self::draw_expanded_tool(expanded_tools, document, width, index, code, detail, input);
+    }
+
+    fn draw_expanded_tool(
+        expanded_tools: &HashSet<ToolToggle>,
+        document: &mut Timeline,
+        width: usize,
+        index: usize,
+        code: Option<&str>,
+        detail: &str,
+        code_toggle: ToolToggle,
+    ) {
+        let saved = code.is_some();
+        let code = clean(code.unwrap_or("Python input not saved"));
+        let indent = 2.min(width.saturating_sub(1));
         let (code, language) = if code.trim().is_empty() {
             ("(empty Python input)", None)
         } else {
@@ -1735,7 +2052,7 @@ impl View {
             width,
             indent,
             Highlighter::new(language, Style::default()),
-            input,
+            code_toggle,
         );
 
         if detail.is_empty() {
@@ -1911,6 +2228,82 @@ fn is_grouped_activity(entry: &Entry) -> bool {
         Entry::Activity { .. } => true,
         Entry::Notice { text } => transcript_edit(text).is_some(),
         _ => false,
+    }
+}
+
+fn is_mid_turn_notice(text: &str) -> bool {
+    text.starts_with("Restored the previous transcript.")
+        || text.starts_with("Used the previous transcript for this response;")
+}
+
+fn is_work_start(history: &[Entry], index: usize) -> bool {
+    match &history[index] {
+        Entry::Activity { .. } => true,
+        Entry::Assistant { .. } => is_commentary(history, index),
+        Entry::Notice { text } => transcript_edit(text).is_some(),
+        _ => false,
+    }
+}
+
+fn work_block_end(history: &[Entry], start: usize) -> usize {
+    let mut end = start;
+    let mut cursor = start;
+    while cursor < history.len() {
+        if is_work_start(history, cursor) {
+            cursor += 1;
+            end = cursor;
+        } else if matches!(&history[cursor], Entry::Notice { text } if is_mid_turn_notice(text)) {
+            cursor += 1;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn commentary_count(history: &[Entry], start: usize, end: usize) -> usize {
+    (start..end)
+        .filter(|&index| {
+            is_commentary(history, index)
+                && matches!(&history[index], Entry::Assistant { text, .. } if !clean(text).trim().is_empty())
+        })
+        .count()
+}
+
+fn work_summary(entries: &[Entry]) -> String {
+    let summary = activity_summary(entries);
+    if summary.is_empty() {
+        "Commentary".into()
+    } else {
+        format!("{summary}, with commentary")
+    }
+}
+
+fn apply_indent(document: &mut Timeline, first: usize, width: usize) {
+    if width < 3 {
+        return;
+    }
+    let indent = 2;
+    for row in &mut document.rows[first..] {
+        row.spans.insert(0, decoration("  ", Style::default()));
+        if let Some((columns, _)) = &mut row.tool_toggle {
+            *columns = columns.start + indent..columns.end + indent;
+        }
+    }
+}
+
+fn apply_rail(document: &mut Timeline, first: usize, width: usize, toggle: ToolToggle) {
+    if width < 3 {
+        return;
+    }
+    let rail_width = 2;
+    for row in &mut document.rows[first..] {
+        row.spans
+            .insert(0, decoration("│ ", Style::default().fg(Color::DarkGray)));
+        if let Some((columns, _)) = &mut row.tool_toggle {
+            *columns = columns.start + rail_width..columns.end + rail_width;
+        }
+        row.rail_toggle = Some((0..rail_width, toggle));
     }
 }
 

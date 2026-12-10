@@ -14,7 +14,7 @@ use crate::attachments::Prompt;
 use crate::config::{Config, ModelSettings};
 use crate::mcp::Mcp;
 use crate::openai::{
-    InterruptedStream, Model, OpenAi, RejectedTranscript, Response, ResponseDelta,
+    InterruptedStream, MessagePhase, Model, OpenAi, RejectedTranscript, Response, ResponseDelta,
 };
 use crate::resources::{Resources, Skill};
 use crate::runner::{self, ToolResult};
@@ -45,6 +45,7 @@ pub enum Event {
     Entry(Entry),
     Skills(Vec<Skill>),
     Models(Vec<Model>),
+    MessageStarted(Option<MessagePhase>),
     Delta(String),
     ClearDraft,
     Status(Option<&'static str>),
@@ -357,13 +358,13 @@ impl Agent {
                 self.emit(Event::Usage(self.usage.clone()));
             }
 
-            let calls = items.iter().filter(|item| item["type"] == "function_call");
-
-            let answer = assistant_text(&items);
-            if !answer.is_empty() {
-                self.record(Entry::Assistant { text: answer })?;
+            let has_calls = items.iter().any(|item| item["type"] == "function_call");
+            for (text, commentary) in assistant_messages(&items, has_calls) {
+                self.record(Entry::Assistant { text, commentary })?;
             }
             self.emit(Event::ClearDraft);
+
+            let calls = items.iter().filter(|item| item["type"] == "function_call");
 
             let mut results = Vec::new();
             for call in calls {
@@ -492,6 +493,9 @@ impl Agent {
                 |delta| match delta {
                     ResponseDelta::ReasoningStarted => set_activity("Thinking"),
                     ResponseDelta::ReasoningFinished => set_activity("Waiting"),
+                    ResponseDelta::MessageStarted(phase) => {
+                        self.emit(Event::MessageStarted(phase));
+                    }
                     ResponseDelta::Text(text) => {
                         set_activity("Working");
                         self.emit(Event::Delta(text));
@@ -540,17 +544,32 @@ impl Agent {
     }
 }
 
-fn assistant_text(items: &[Value]) -> String {
-    items
+fn assistant_messages(items: &[Value], has_calls: bool) -> Vec<(String, bool)> {
+    let messages: Vec<_> = items
         .iter()
         .filter(|item| item["type"] == "message" && item["role"] == "assistant")
-        .filter_map(|message| message["content"].as_array())
-        .flatten()
-        .filter_map(|part| match part["type"].as_str() {
-            Some("output_text") => part["text"].as_str(),
-            Some("refusal") => part["refusal"].as_str(),
-            _ => None,
+        .filter_map(|message| {
+            let text = message["content"]
+                .as_array()?
+                .iter()
+                .filter_map(|part| match part["type"].as_str() {
+                    Some("output_text") => part["text"].as_str(),
+                    Some("refusal") => part["refusal"].as_str(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!text.trim().is_empty()).then_some((text, message["phase"].as_str()))
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+    let has_final = messages
+        .iter()
+        .any(|(_, phase)| *phase != Some("commentary"));
+    messages
+        .into_iter()
+        .map(|(text, phase)| {
+            let commentary = has_calls || (phase == Some("commentary") && has_final);
+            (text, commentary)
+        })
+        .collect()
 }

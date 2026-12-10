@@ -19,9 +19,16 @@ pub const DEFAULT_MODEL: &str = "gpt-6.2-sol";
 const API: &str = "https://api.openai.com/v1";
 const CATALOG_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessagePhase {
+    Commentary,
+    FinalAnswer,
+}
+
 pub enum ResponseDelta {
     ReasoningStarted,
     ReasoningFinished,
+    MessageStarted(Option<MessagePhase>),
     Text(String),
     GeneratingTool,
 }
@@ -237,6 +244,19 @@ impl OpenAi {
                 }
                 "response.output_item.done" if data["item"]["type"] == "reasoning" => {
                     delta(ResponseDelta::ReasoningFinished);
+                }
+                "response.output_item.added"
+                    if data["item"]["type"] == "message"
+                        && data["item"]["role"]
+                            .as_str()
+                            .is_none_or(|role| role == "assistant") =>
+                {
+                    let phase = match data["item"]["phase"].as_str() {
+                        Some("commentary") => Some(MessagePhase::Commentary),
+                        Some("final_answer") => Some(MessagePhase::FinalAnswer),
+                        _ => None,
+                    };
+                    delta(ResponseDelta::MessageStarted(phase));
                 }
                 "response.output_text.delta" | "response.refusal.delta" => {
                     if let Some(text) = data["delta"].as_str() {

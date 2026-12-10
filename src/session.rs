@@ -26,6 +26,8 @@ pub enum Entry {
     },
     Assistant {
         text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        commentary: bool,
     },
     Activity {
         summary: String,
@@ -403,7 +405,7 @@ impl Session {
 
     fn rebuild_context(&self, history: &[Entry]) -> Result<Vec<Value>> {
         let mut items = Vec::new();
-        for entry in history {
+        for (index, entry) in history.iter().enumerate() {
             match entry {
                 Entry::User {
                     text,
@@ -413,7 +415,7 @@ impl Session {
                     self.restore_prompt(text, images)?
                         .message(text, *prompt_id)?,
                 ),
-                Entry::Assistant { text } => {
+                Entry::Assistant { text, .. } if !is_commentary(history, index) => {
                     items.push(json!({"role": "assistant", "content": text}))
                 }
                 _ => {}
@@ -697,6 +699,21 @@ impl ModelContext {
         self.stamp =
             (before.modified == after.modified && before.len == after.len).then_some(after);
         Ok(())
+    }
+}
+
+pub fn is_commentary(history: &[Entry], index: usize) -> bool {
+    match history.get(index) {
+        Some(Entry::Assistant {
+            commentary: true, ..
+        }) => true,
+        Some(Entry::Assistant {
+            commentary: false, ..
+        }) => history[index + 1..]
+            .iter()
+            .take_while(|entry| !matches!(entry, Entry::User { .. }))
+            .any(|entry| matches!(entry, Entry::Activity { .. })),
+        _ => false,
     }
 }
 
