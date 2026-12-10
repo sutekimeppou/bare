@@ -16,13 +16,15 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
-use crate::attachments::{MAX_IMAGES, MAX_SOURCE_BYTES, data_url, read_file};
+use crate::attachments::{MAX_SOURCE_BYTES, data_url, read_file};
 use crate::mcp::{Bridge, Mcp};
 
 pub use self::python::{Cli as PythonCli, cli as python_cli};
 
 const WORKER: &str = include_str!("worker.py");
 const OUTPUT_LIMIT: usize = 24 * 1024;
+const IMAGE_STAGING_LIMIT: usize = 72 * 1024 * 1024;
+const ENCODED_IMAGE_LIMIT: usize = 16 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(120);
 
 pub struct ToolResult {
@@ -85,7 +87,7 @@ pub async fn run(
         .arg(artifacts.path())
         .arg(bridge.as_ref().map_or(Path::new(""), Bridge::path))
         .arg(MAX_SOURCE_BYTES.to_string())
-        .arg(MAX_IMAGES.to_string())
+        .arg(IMAGE_STAGING_LIMIT.to_string())
         .current_dir(cwd)
         .env_remove("OPENAI_API_KEY")
         .env_remove("OPENAI_ACCESS_TOKEN")
@@ -224,7 +226,9 @@ async fn finish_capture(mut task: JoinHandle<String>) -> String {
 fn load_images(dir: &Path) -> (Vec<String>, Vec<String>) {
     let mut images = Vec::new();
     let mut errors = Vec::new();
-    for index in 0..MAX_IMAGES {
+    let mut remaining = ENCODED_IMAGE_LIMIT;
+
+    for index in 0.. {
         let path = dir.join(format!("image-{index}"));
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             break;
@@ -235,7 +239,18 @@ fn load_images(dir: &Path) -> (Vec<String>, Vec<String>) {
         }
 
         match read_file(&path).and_then(|bytes| data_url(&bytes)) {
-            Ok(url) => images.push(url),
+            Ok(url) if url.len() <= remaining => {
+                remaining -= url.len();
+                images.push(url);
+            }
+            Ok(_) => {
+                errors.push(format!(
+                    "Omitted tool image {} and any remaining images: encoded images would exceed {} MiB for this run",
+                    index + 1,
+                    ENCODED_IMAGE_LIMIT / (1024 * 1024)
+                ));
+                break;
+            }
             Err(error) => errors.push(error.to_string()),
         }
     }

@@ -8,14 +8,17 @@ import socket
 import struct
 import subprocess
 import sys
+from threading import Lock
 from pathlib import Path
 
 OUTPUT_LIMIT = 24 * 1024
 artifacts = Path(sys.argv[1])
 image_count = 0
+staged_image_bytes = 0
+image_lock = Lock()
 mcp_socket = sys.argv[2]
 IMAGE_SOURCE_LIMIT = int(sys.argv[3])
-MAX_IMAGES = int(sys.argv[4])
+IMAGE_STAGING_LIMIT = int(sys.argv[4])
 
 
 def text(value):
@@ -52,21 +55,26 @@ class _Discard:
 
 def image(path):
     """Attach a PNG, JPEG, WebP, or GIF file to the tool result."""
-    global image_count
-    if image_count >= MAX_IMAGES:
-        raise ValueError(f"At most {MAX_IMAGES} images per tool call")
+    global image_count, staged_image_bytes
 
     path = Path(path)
     if not path.is_file():
         raise ValueError("Pass a path to an image file")
 
-    with path.open("rb") as source:
-        data = source.read(IMAGE_SOURCE_LIMIT + 1)
-    if len(data) > IMAGE_SOURCE_LIMIT:
-        raise ValueError(f"Source images must be {IMAGE_SOURCE_LIMIT // (1024 * 1024)} MiB or smaller")
+    with image_lock:
+        with path.open("rb") as source:
+            data = source.read(IMAGE_SOURCE_LIMIT + 1)
+        if len(data) > IMAGE_SOURCE_LIMIT:
+            raise ValueError(f"Source images must be {IMAGE_SOURCE_LIMIT // (1024 * 1024)} MiB or smaller")
 
-    (artifacts / f"image-{image_count}").write_bytes(data)
-    image_count += 1
+        # Charge at least one block per file so tiny inputs cannot create unlimited artifacts.
+        staged_bytes = max(len(data), 4096)
+        if staged_image_bytes + staged_bytes > IMAGE_STAGING_LIMIT:
+            raise ValueError(f"Staged images must total {IMAGE_STAGING_LIMIT // (1024 * 1024)} MiB or less per tool call")
+
+        (artifacts / f"image-{image_count}").write_bytes(data)
+        staged_image_bytes += staged_bytes
+        image_count += 1
 
 
 class Mcp:
