@@ -1,6 +1,8 @@
 use std::rc::Rc;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd, TextMergeStream,
+};
 use ratatui::style::{Color, Style};
 use unicode_width::UnicodeWidthStr as _;
 
@@ -22,7 +24,7 @@ pub fn render(document: &mut Timeline, text: &str, columns: usize) {
     };
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for event in Parser::new_ext(text, options) {
+    for event in TextMergeStream::new(Parser::new_ext(text, options)) {
         renderer.event(event);
     }
     renderer.flush();
@@ -60,6 +62,11 @@ impl Renderer<'_> {
         match event {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
+            Event::Text(text) if self.code.is_none() && self.link.is_none() => {
+                let style = self.styles.last().copied().unwrap_or_default();
+                self.line
+                    .extend(Run::prose(&text.replace('\t', "    "), style));
+            }
             Event::Text(text)
             | Event::InlineMath(text)
             | Event::DisplayMath(text)

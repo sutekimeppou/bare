@@ -1,5 +1,8 @@
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::LazyLock;
+
+use linkify::{LinkFinder, LinkKind};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -21,6 +24,31 @@ impl Run {
             style,
             link: None,
         }
+    }
+
+    pub fn prose(text: &str, style: Style) -> impl Iterator<Item = Self> + '_ {
+        static FINDER: LazyLock<LinkFinder> = LazyLock::new(|| {
+            let mut finder = LinkFinder::new();
+            finder.kinds(&[LinkKind::Url]);
+            finder
+        });
+
+        FINDER.spans(text).map(move |span| {
+            let text = span.as_str();
+            let is_web_url = span.kind().is_some()
+                && text.split_once("://").is_some_and(|(scheme, _)| {
+                    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+                });
+            if is_web_url {
+                Self {
+                    text: text.into(),
+                    style: style.fg(Color::Blue).underlined(),
+                    link: Some(Rc::from(text)),
+                }
+            } else {
+                Self::new(text, style)
+            }
+        })
     }
 }
 
@@ -250,7 +278,7 @@ impl Timeline {
 
     pub fn plain(&mut self, text: &str, width: usize, style: Style, background: Option<Color>) {
         for line in text.split('\n') {
-            self.line(vec![Run::new(line, style)], width, 0, background);
+            self.line(Run::prose(line, style).collect(), width, 0, background);
         }
     }
 

@@ -15,6 +15,7 @@ flate2 = "1"
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+linkify = "0.12"
 nix = { version = "0.31", features = ["fs", "poll", "process", "signal", "term"] }
 open = "5"
 pulldown-cmark = { version = "0.13", default-features = false }
