@@ -1384,10 +1384,14 @@ impl View {
     fn update_chat(&mut self, width: usize) {
         let mut start = self.relayout_from.take().unwrap_or(self.draft_start);
         if start.entry == self.draft_start.entry
-            && matches!(self.history.get(start.entry), Some(Entry::Activity { .. }))
-            && start.entry.checked_sub(1).is_some_and(|index| {
-                matches!(self.history.get(index), Some(Entry::Activity { .. }))
-            })
+            && self
+                .history
+                .get(start.entry)
+                .is_some_and(is_grouped_activity)
+            && start
+                .entry
+                .checked_sub(1)
+                .is_some_and(|index| self.history.get(index).is_some_and(is_grouped_activity))
             && let Some(group) = self.tool_groups.last()
         {
             start = *group;
@@ -1421,12 +1425,15 @@ impl View {
                     markdown::render(document, &clean(text), width);
                 }
                 Entry::Rewind { .. } => {}
-                Entry::Notice { text } => {
+                Entry::Notice { text } if transcript_edit(text).is_none() => {
                     document.ui(&clean(text).replace('\n', " "), Style::default().dim());
                 }
-                Entry::Activity { .. } => {
+                Entry::Activity { .. } | Entry::Notice { .. } => {
                     self.tool_groups.push(ChatPosition::at_end(index, document));
-                    while matches!(history.peek(), Some((_, Entry::Activity { .. }))) {
+                    while history
+                        .peek()
+                        .is_some_and(|(_, entry)| is_grouped_activity(entry))
+                    {
                         history.next();
                     }
                     let end = history
@@ -1469,6 +1476,10 @@ impl View {
                     code.as_deref(),
                     detail,
                 );
+            } else if let Entry::Notice { text } = entry {
+                let indent = " ".repeat(2.min(width.saturating_sub(1)));
+                let text = clean(text).replace('\n', " ");
+                document.ui(&format!("{indent}{text}"), Style::default().dim());
             }
         }
     }
@@ -1658,7 +1669,38 @@ fn prompt_preview(text: &str, limit: usize) -> String {
     label
 }
 
+enum TranscriptEdit {
+    Applied,
+    Rejected,
+}
+
+fn transcript_edit(text: &str) -> Option<TranscriptEdit> {
+    // Both outcomes are saved as notices, including in older sessions.
+    if text.starts_with("Ignored transcript edit: ") {
+        return Some(TranscriptEdit::Rejected);
+    }
+
+    let counts = text
+        .strip_prefix("Loaded transcript edit (")?
+        .strip_suffix(" items).")?;
+    let (before, after) = counts.split_once(" → ")?;
+    before.parse::<usize>().ok()?;
+    after.parse::<usize>().ok()?;
+    Some(TranscriptEdit::Applied)
+}
+
+fn is_grouped_activity(entry: &Entry) -> bool {
+    match entry {
+        Entry::Activity { .. } => true,
+        Entry::Notice { text } => transcript_edit(text).is_some(),
+        _ => false,
+    }
+}
+
 fn activity_summary(entries: &[Entry]) -> String {
+    let mut python_calls = 0usize;
+    let mut transcript_edits = 0usize;
+    let mut failed_edits = 0usize;
     let mut shell_commands = 0u64;
     let mut other = BTreeMap::new();
     let mut calls_by_server = BTreeMap::new();
@@ -1667,8 +1709,16 @@ fn activity_summary(entries: &[Entry]) -> String {
             summary, mcp_calls, ..
         } = entry
         else {
+            if let Entry::Notice { text } = entry {
+                match transcript_edit(text) {
+                    Some(TranscriptEdit::Applied) => transcript_edits += 1,
+                    Some(TranscriptEdit::Rejected) => failed_edits += 1,
+                    None => {}
+                }
+            }
             continue;
         };
+        python_calls += 1;
 
         let commands = summary.strip_prefix("Ran ").and_then(|tail| {
             tail.strip_suffix(" shell commands")
@@ -1686,9 +1736,11 @@ fn activity_summary(entries: &[Entry]) -> String {
         }
     }
 
-    let python_calls = entries.len();
-    let unit = if python_calls == 1 { "call" } else { "calls" };
-    let mut parts = vec![format!("Ran {python_calls} Python {unit}")];
+    let mut parts = Vec::new();
+    if python_calls > 0 {
+        let unit = if python_calls == 1 { "call" } else { "calls" };
+        parts.push(format!("Ran {python_calls} Python {unit}"));
+    }
     if shell_commands > 0 {
         let unit = if shell_commands == 1 { "call" } else { "calls" };
         parts.push(format!("{shell_commands} shell {unit}"));
@@ -1708,6 +1760,26 @@ fn activity_summary(entries: &[Entry]) -> String {
         } else {
             format!("{summary} {count} times")
         });
+    }
+
+    if transcript_edits > 0 {
+        let verb = if parts.is_empty() { "Edited" } else { "edited" };
+        let frequency = if transcript_edits == 1 {
+            "once".to_owned()
+        } else {
+            format!("{transcript_edits} times")
+        };
+        parts.push(format!("{verb} transcript {frequency}"));
+    }
+
+    if failed_edits > 0 {
+        let verb = if parts.is_empty() { "Failed" } else { "failed" };
+        let suffix = if failed_edits == 1 {
+            String::new()
+        } else {
+            format!(" {failed_edits} times")
+        };
+        parts.push(format!("{verb} to edit transcript{suffix}"));
     }
 
     parts.join(", ")
