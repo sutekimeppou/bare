@@ -14,6 +14,7 @@ mod tui;
 use std::io::IsTerminal as _;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -104,20 +105,17 @@ async fn main() -> Result<()> {
         "Bare needs an interactive terminal."
     );
     openai.auth.check()?;
-    let needs_default_model = args.resume.is_none() && args.model.is_none();
-    let models = openai.cached_models(needs_default_model).await?;
+    let (models, catalog_fresh) = openai.cached_models();
 
     let session = match args.resume {
         Some(id) => Session::open(&root, id, args.model)?,
         None => {
-            let model = match args.model {
-                Some(model) => model,
-                None => models
+            let model = args.model.unwrap_or_else(|| {
+                models
                     .first()
-                    .context("No models are available on this ChatGPT plan")?
-                    .slug
-                    .clone(),
-            };
+                    .map_or(openai::DEFAULT_MODEL, |model| model.slug.as_str())
+                    .to_owned()
+            });
             Session::create(&root, std::env::current_dir()?, model)?
         }
     };
@@ -138,8 +136,10 @@ async fn main() -> Result<()> {
     let (commands, command_rx) = mpsc::unbounded_channel();
     let (event_tx, events) = mpsc::unbounded_channel();
     let info = session.info.clone();
+    let openai = Arc::new(openai);
+    let refresh_events = event_tx.downgrade();
     let agent = agent::Agent::new(
-        openai,
+        openai.clone(),
         root.clone(),
         session,
         config,
@@ -147,6 +147,15 @@ async fn main() -> Result<()> {
         mcp,
         event_tx,
     )?;
+    let catalog_refresh = (!catalog_fresh).then(|| {
+        tokio::spawn(async move {
+            if let Ok(models) = openai.models().await
+                && let Some(events) = refresh_events.upgrade()
+            {
+                let _ = events.send(agent::Event::Models(models));
+            }
+        })
+    });
     let worker = tokio::spawn(agent.run(command_rx));
     let result = tui::run(
         tui::View::new(
@@ -161,6 +170,9 @@ async fn main() -> Result<()> {
         events,
     )
     .await;
+    if let Some(refresh) = catalog_refresh {
+        refresh.abort();
+    }
     worker.await.context("The agent stopped unexpectedly")?;
     result
 }

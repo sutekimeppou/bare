@@ -13,7 +13,9 @@ use uuid::Uuid;
 use crate::attachments::Prompt;
 use crate::config::{Config, ModelSettings};
 use crate::mcp::Mcp;
-use crate::openai::{InterruptedStream, OpenAi, RejectedTranscript, Response, ResponseDelta};
+use crate::openai::{
+    InterruptedStream, Model, OpenAi, RejectedTranscript, Response, ResponseDelta,
+};
 use crate::resources::{Resources, Skill};
 use crate::runner::{self, ToolResult};
 use crate::session::{Entry, ModelContext, Rewound, Session, SessionInfo, SessionUsage};
@@ -42,6 +44,7 @@ pub enum Command {
 pub enum Event {
     Entry(Entry),
     Skills(Vec<Skill>),
+    Models(Vec<Model>),
     Delta(String),
     ClearDraft,
     Status(Option<&'static str>),
@@ -83,7 +86,7 @@ impl PythonArguments {
 }
 
 pub struct Agent {
-    openai: OpenAi,
+    openai: Arc<OpenAi>,
     root: PathBuf,
     session: Session,
     context: ModelContext,
@@ -98,7 +101,7 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(
-        openai: OpenAi,
+        openai: Arc<OpenAi>,
         root: PathBuf,
         session: Session,
         config: Config,

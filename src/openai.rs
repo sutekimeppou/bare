@@ -14,6 +14,7 @@ use crate::config::ModelSettings;
 use crate::session::{SessionInfo, read_json, write_json};
 
 pub const PROVIDER: &str = "openai";
+pub const DEFAULT_MODEL: &str = "gpt-6.2-sol";
 
 const API: &str = "https://api.openai.com/v1";
 const CATALOG_MAX_AGE: Duration = Duration::from_secs(60 * 60);
@@ -110,30 +111,17 @@ impl OpenAi {
         Ok(())
     }
 
-    pub async fn cached_models(&self, needs_default_model: bool) -> Result<Vec<Model>> {
-        let cached = read_json::<Vec<Model>>(&self.catalog_path)
-            .ok()
-            .filter(|models| !models.is_empty());
-
-        if needs_default_model && cached.is_none() {
-            return self.models().await;
-        }
-
-        let fresh = self
-            .catalog_path
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age < CATALOG_MAX_AGE);
-        if fresh && let Some(models) = cached {
-            return Ok(models);
-        }
-
-        match tokio::time::timeout(Duration::from_secs(3), self.models()).await {
-            Ok(Ok(models)) => Ok(models),
-            _ => Ok(cached.unwrap_or_default()),
-        }
+    pub fn cached_models(&self) -> (Vec<Model>, bool) {
+        let models = read_json::<Vec<Model>>(&self.catalog_path).unwrap_or_default();
+        let fresh = !models.is_empty()
+            && self
+                .catalog_path
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age < CATALOG_MAX_AGE);
+        (models, fresh)
     }
 
     pub async fn models(&self) -> Result<Vec<Model>> {

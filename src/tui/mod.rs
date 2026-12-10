@@ -876,6 +876,7 @@ impl View {
     fn on_agent(&mut self, event: agent::Event) -> Result<()> {
         match event {
             agent::Event::Skills(skills) => self.command_items = menu_items(skills),
+            agent::Event::Models(models) => self.models = models,
             agent::Event::Entry(entry) => {
                 if matches!(entry, Entry::Assistant { .. }) {
                     self.draft.clear();
