@@ -71,6 +71,38 @@ impl Screen {
         drawn.and(finished)
     }
 
+    pub fn redraw_rows(&mut self, area: Rect, render: impl FnOnce(&mut Buffer)) -> io::Result<()> {
+        debug_assert_eq!(area.x, self.displayed.area.x);
+        debug_assert_eq!(area.width, self.displayed.area.width);
+        let start = self.displayed.index_of(area.x, area.y);
+        let end = start + usize::from(area.width) * usize::from(area.height);
+        let previous = Buffer {
+            area,
+            content: self.displayed.content[start..end].to_vec(),
+        };
+        let mut next = Buffer::empty(area);
+        render(&mut next);
+
+        let mut changes = previous.diff_iter(&next).peekable();
+        if changes.peek().is_none() {
+            return Ok(());
+        }
+
+        queue!(self.backend(), BeginSynchronizedUpdate)?;
+        let cursor = self.cursor;
+        let drawn = (|| {
+            self.backend().draw(changes)?;
+            if let Some(cursor) = cursor {
+                queue!(self.backend(), MoveTo(cursor.x, cursor.y))?;
+            }
+            Ok(())
+        })();
+        let finished = execute!(self.backend(), EndSynchronizedUpdate);
+        drawn.and(finished)?;
+        self.displayed.content[start..end].swap_with_slice(&mut next.content);
+        Ok(())
+    }
+
     pub fn scroll(
         &mut self,
         chat: Rect,

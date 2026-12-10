@@ -95,6 +95,19 @@ impl Row {
         best
     }
 
+    pub fn selection_changed(
+        &self,
+        before: Option<&Range<usize>>,
+        after: Option<&Range<usize>>,
+    ) -> bool {
+        self.spans.iter().any(|span| match &span.text {
+            SpanText::Copied(range) => {
+                selection_overlap(before, range) != selection_overlap(after, range)
+            }
+            SpanText::Decoration(_) => false,
+        })
+    }
+
     pub fn draw(
         &self,
         buffer: &mut Buffer,
@@ -132,12 +145,8 @@ impl Row {
             match &span.text {
                 SpanText::Decoration(text) => draw(text, span.style),
                 SpanText::Copied(range) => {
-                    let selected =
-                        selection.map(|s| s.start.max(range.start)..s.end.min(range.end));
-                    if let Some(selected) = selected.filter(|s| {
-                        s.start < s.end
-                            && copied.is_char_boundary(s.start)
-                            && copied.is_char_boundary(s.end)
+                    if let Some(selected) = selection_overlap(selection, range).filter(|s| {
+                        copied.is_char_boundary(s.start) && copied.is_char_boundary(s.end)
                     }) {
                         draw(&copied[range.start..selected.start], span.style);
                         draw(
@@ -152,6 +161,16 @@ impl Row {
             }
         }
     }
+}
+
+fn selection_overlap(
+    selection: Option<&Range<usize>>,
+    text: &Range<usize>,
+) -> Option<Range<usize>> {
+    let selection = selection?;
+    let start = selection.start.max(text.start);
+    let end = selection.end.min(text.end);
+    (start < end).then_some(start..end)
 }
 
 #[derive(Default)]

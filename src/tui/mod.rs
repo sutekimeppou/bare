@@ -377,6 +377,18 @@ impl View {
                     let wheel = matches!(&event, Event::Mouse(mouse) if matches!(
                         mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                     )) && !self.selecting && self.overlay.is_none() && !self.resuming;
+                    let selection_enabled = self.overlay.is_none() && !self.resuming;
+                    let dragging = selection_enabled && self.selecting && matches!(
+                        &event, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Drag(MouseButton::Left)
+                    );
+                    let changes_selection = dragging || (selection_enabled && matches!(
+                        &event, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    ));
+                    let previous_selection = if changes_selection {
+                        self.drag.as_ref().and_then(Drag::range)
+                    } else {
+                        None
+                    };
                     match &event {
                         Event::Resize(_, _) => smooth_scroll.resize(),
                         Event::Mouse(mouse) if smooth_scroll.is_animating() && matches!(
@@ -389,6 +401,7 @@ impl View {
                             // offset. Keep that grid row in place when selection begins.
                             self.set_scroll_target(self.scroll);
                             smooth_scroll.reset_motion();
+                            dirty = true;
                         }
                         Event::Key(key) if key.kind != KeyEventKind::Release => {
                             if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
@@ -403,6 +416,9 @@ impl View {
                     }
                     let previous_top = self.top;
                     if !self.on_input(event, row_at_pointer)? { return Ok(Exit::Quit); }
+                    if changes_selection {
+                        self.selection_frame(terminal, previous_selection)?;
+                    }
                     if wheel {
                         let was_animating = smooth_scroll.is_animating();
                         smooth_scroll.animate_to(self.scroll_target());
@@ -413,6 +429,10 @@ impl View {
                     if immediate {
                         terminal.draw(|frame, output| self.draw(frame, smooth_scroll, output))?;
                         dirty = false;
+                    } else if dragging {
+                        // The highlight is already on screen. Only drag-to-scroll
+                        // needs a full redraw, on the normal cadence.
+                        dirty |= previous_top != self.top;
                     } else if !wheel || (previous_top != self.top
                         && (!smooth_scroll.is_animating() || previous_top.is_some() != self.top.is_some()))
                     {
@@ -474,6 +494,39 @@ impl View {
         )?;
         self.scroll = row;
         Ok(())
+    }
+
+    fn selection_frame(
+        &self,
+        terminal: &mut Screen,
+        before: Option<Range<usize>>,
+    ) -> io::Result<()> {
+        let after = self.drag.as_ref().and_then(Drag::range);
+        let chat = self.chat;
+        if chat.is_empty() || before == after {
+            return Ok(());
+        }
+
+        let first = self.scroll;
+        let mut changed = self
+            .timeline
+            .rows
+            .iter()
+            .skip(first)
+            .take(usize::from(chat.height))
+            .enumerate()
+            .filter(|(_, row)| row.selection_changed(before.as_ref(), after.as_ref()));
+        let Some((start, _)) = changed.next() else {
+            return Ok(());
+        };
+        let end = changed.next_back().map_or(start, |(row, _)| row);
+        let area = Rect::new(
+            chat.x,
+            chat.y + start as u16,
+            chat.width,
+            (end - start + 1) as u16,
+        );
+        terminal.redraw_rows(area, |buffer| self.draw_chat(buffer, area, first + start))
     }
 
     fn on_input(&mut self, event: Event, row_at_pointer: Option<usize>) -> Result<bool> {
