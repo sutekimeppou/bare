@@ -88,6 +88,7 @@ pub async fn run(
         .env_remove("OPENAI_API_KEY")
         .env_remove("OPENAI_ACCESS_TOKEN")
         .env_remove("BARE_HOME")
+        .env_remove(crate::program_resume::TOKEN_ENV)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

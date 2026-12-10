@@ -5,6 +5,7 @@ mod commands;
 mod config;
 mod mcp;
 mod openai;
+mod program_resume;
 mod resources;
 mod runner;
 mod session;
@@ -32,6 +33,10 @@ struct Args {
     #[arg(long)]
     resume: Option<Uuid>,
 
+    /// Use this directory for Bare state instead of BARE_HOME or ~/.bare.
+    #[arg(long)]
+    home: Option<PathBuf>,
+
     /// Select a model by the ID shown in `bare models`.
     #[arg(long)]
     model: Option<String>,
@@ -56,7 +61,7 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let root = bare_home()?;
+    let root = bare_home(args.home)?;
 
     if matches!(args.command, Some(Command::Sessions)) {
         for session in Session::list(&root)? {
@@ -160,9 +165,9 @@ async fn main() -> Result<()> {
     result
 }
 
-fn bare_home() -> Result<PathBuf> {
-    let dir = match std::env::var_os("BARE_HOME") {
-        Some(dir) => PathBuf::from(dir),
+fn bare_home(home: Option<PathBuf>) -> Result<PathBuf> {
+    let dir = match home.or_else(|| std::env::var_os("BARE_HOME").map(PathBuf::from)) {
+        Some(dir) => dir,
         None => {
             PathBuf::from(std::env::var_os("HOME").context("Set HOME or BARE_HOME")?).join(".bare")
         }

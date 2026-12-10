@@ -35,6 +35,7 @@ pub async fn cli(root: &Path, command: Cli) -> Result<()> {
             "--only-binary=:all:",
             "--",
         ])
+        .env_remove(crate::program_resume::TOKEN_ENV)
         .env("PIP_CONFIG_FILE", "/dev/null")
         .args(packages)
         .status()

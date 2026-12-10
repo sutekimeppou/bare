@@ -40,12 +40,19 @@ use crate::agent::{self, Command, Outcome, Steering};
 use crate::attachments::{self, Image, Prompt};
 use crate::commands::{Builtin, CommandItem, menu_items};
 use crate::openai::{Model, ReasoningLevel};
+use crate::program_resume::ProgramResume;
 use crate::session::{Entry, SavedChat, Session, SessionInfo, SessionUsage};
 
 const HIGHLIGHT_BACKGROUND: Color = Color::Rgb(38, 37, 39);
 const DOUBLE_ESCAPE: Duration = Duration::from_millis(500);
 
+enum Exit {
+    Quit,
+    Disconnected,
+}
+
 pub async fn run(mut view: View, events: UnboundedReceiver<agent::Event>) -> Result<()> {
+    let program_resume = ProgramResume::detect();
     let mut terminal = ratatui::try_init()?;
     let result = async {
         execute!(
@@ -54,13 +61,20 @@ pub async fn run(mut view: View, events: UnboundedReceiver<agent::Event>) -> Res
             EnableMouseCapture,
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )?;
-        view.run(&mut terminal, events).await
+        view.run(&mut terminal, events, program_resume.as_ref())
+            .await
     }
     .await;
 
     view.stop();
     if terminal_disconnected().unwrap_or(false) {
         return Ok(());
+    }
+
+    if matches!(result, Ok(Exit::Quit))
+        && let Some(program_resume) = &program_resume
+    {
+        program_resume.clear(terminal.backend_mut());
     }
 
     let disable = execute!(
@@ -260,7 +274,8 @@ impl View {
         &mut self,
         terminal: &mut ratatui::DefaultTerminal,
         mut events: UnboundedReceiver<agent::Event>,
-    ) -> Result<()> {
+        program_resume: Option<&ProgramResume>,
+    ) -> Result<Exit> {
         let mut input = EventStream::new();
         let mut hangup = signal(SignalKind::hangup())?;
         let mut terminal_check = tokio::time::interval(Duration::from_millis(250));
@@ -270,28 +285,32 @@ impl View {
         let mut dirty = true;
         let mut reported = None;
 
+        if let Some(program_resume) = program_resume {
+            program_resume.report(terminal.backend_mut(), &self.info, &self.root);
+        }
+
         loop {
             if reported != Some(self.status) {
                 self.status.write_to(terminal.backend_mut())?;
                 reported = Some(self.status);
             }
             tokio::select! {
-                _ = hangup.recv() => return Ok(()),
+                _ = hangup.recv() => return Ok(Exit::Disconnected),
                 _ = terminal_check.tick() => {
                     // A pane can disappear without delivering SIGHUP or a Crossterm event.
                     if terminal_disconnected()? {
-                        return Ok(());
+                        return Ok(Exit::Disconnected);
                     }
                 }
                 event = input.next() => {
-                    let Some(event) = event else { return Ok(()) };
+                    let Some(event) = event else { return Ok(Exit::Disconnected) };
                     let event = event?;
                     let immediate = match &event {
                         Event::Key(key) => key.kind != KeyEventKind::Release,
                         Event::Paste(_) | Event::Resize(_, _) => true,
                         _ => false,
                     };
-                    if !self.on_input(event)? { return Ok(()); }
+                    if !self.on_input(event)? { return Ok(Exit::Quit); }
                     if immediate {
                         self.draw_frame(terminal)?;
                         dirty = false;
@@ -300,7 +319,11 @@ impl View {
                     }
                 }
                 event = events.recv() => {
+                    let previous_id = self.info.id;
                     self.on_agent(event.context("The agent stopped unexpectedly")?)?;
+                    if self.info.id != previous_id && let Some(program_resume) = program_resume {
+                        program_resume.report(terminal.backend_mut(), &self.info, &self.root);
+                    }
                     dirty = true;
                 }
                 result = async { self.saved_chats_load.as_mut().unwrap().await }, if self.saved_chats_load.is_some() => {
@@ -1749,6 +1772,7 @@ fn open_link(cwd: &Path, link: &str) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     tokio::process::Command::new("open")
+        .env_remove(crate::program_resume::TOKEN_ENV)
         .arg("-t")
         .arg(&path)
         .spawn()

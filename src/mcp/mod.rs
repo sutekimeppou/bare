@@ -368,7 +368,9 @@ impl Mcp {
         for (key, value) in &server.env {
             command.env(key, expand_env(value)?);
         }
-        command.args(server.args.iter().map(|arg| expand_home(arg)));
+        command
+            .env_remove(crate::program_resume::TOKEN_ENV)
+            .args(server.args.iter().map(|arg| expand_home(arg)));
         let (transport, _) = TokioChildProcess::builder(command)
             .stderr(Stdio::null())
             .spawn()
