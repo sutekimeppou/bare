@@ -2045,9 +2045,13 @@ impl View {
         top_level: bool,
     ) -> bool {
         let group = ToolToggle::Group(start);
+        let expanded = expanded_tools.contains(&group);
         let first = document.rows.len();
-        let inner_width = rail_content_width(width);
-        let summary_width = if top_level { inner_width } else { width };
+        let summary_width = if top_level || expanded {
+            rail_content_width(width)
+        } else {
+            width
+        };
         summary_label(
             document,
             &activity_summary(entries),
@@ -2055,13 +2059,15 @@ impl View {
             summary_width,
             group,
         );
-        if top_level {
-            apply_rail(&mut document.rows[first..], width, Rail::Padding, None);
+        if top_level || expanded {
+            let rail = if expanded { Rail::Start } else { Rail::Padding };
+            apply_rail(&mut document.rows[first..], width, rail, Some(group));
         }
-        if !expanded_tools.contains(&group) {
+        if !expanded {
             return false;
         }
 
+        let inner_width = rail_content_width(summary_width);
         for (offset, entry) in entries.iter().enumerate() {
             let first = document.rows.len();
             if let Entry::Activity { detail, code, .. } = entry {
@@ -2091,6 +2097,7 @@ impl View {
                 document.ui(&clean(text).replace('\n', " "), Style::default().dim());
             }
 
+            apply_rail(&mut document.rows[first..], summary_width, Rail::Dash, None);
             apply_rail(&mut document.rows[first..], width, Rail::Branch, None);
             if offset + 1 == entries.len() {
                 close_rail(&mut document.rows[first..], width);
@@ -2128,12 +2135,12 @@ impl View {
         }
 
         let output = ToolToggle::Output(index);
+        let first = document.rows.len();
         if expanded_tools.contains(&output) {
-            document.gap();
             tool_text(
                 document,
                 &clean(detail.strip_suffix('\n').unwrap_or(detail)),
-                width,
+                rail_content_width(width),
                 Highlighter::new(None, Style::default().dim()),
                 output,
             );
@@ -2143,6 +2150,7 @@ impl View {
             let label = format!("Show {lines} {unit} of output");
             tool_label(document, &label, output);
         }
+        apply_rail(&mut document.rows[first..], width, Rail::End, None);
     }
 
     fn status_line(&self) -> String {
@@ -2354,6 +2362,8 @@ fn work_summary(entries: &[Entry]) -> String {
 
 #[derive(Clone, Copy)]
 enum Rail {
+    Start,
+    Dash,
     Straight,
     Branch,
     End,
@@ -2363,6 +2373,8 @@ enum Rail {
 impl Rail {
     fn span(self) -> timeline::Span {
         let text = match self {
+            Self::Start => "┌",
+            Self::Dash => "─",
             Self::Straight => "│",
             Self::Branch => "├",
             Self::End => "└",
@@ -2388,7 +2400,11 @@ fn apply_rail(rows: &mut [Row], width: usize, first: Rail, toggle: Option<ToolTo
     }
 
     for (index, row) in rows.iter_mut().enumerate() {
-        let rail = if index == 0 { first } else { Rail::Straight };
+        let rail = match (index, first) {
+            (0, _) => first,
+            (_, Rail::Dash | Rail::End | Rail::Padding) => Rail::Padding,
+            _ => Rail::Straight,
+        };
         row.spans.insert(0, rail.span());
         if let Some((columns, _)) = &mut row.tool_toggle {
             *columns = columns.start + RAIL_WIDTH..columns.end + RAIL_WIDTH;
