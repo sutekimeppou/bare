@@ -51,12 +51,16 @@ impl ToolResult {
         }
     }
 
-    pub fn output(&self) -> Value {
-        let text = if self.detail.is_empty() {
+    pub fn output(&self, context: Option<&str>) -> Value {
+        let mut text = if self.detail.is_empty() {
             self.summary.clone()
         } else {
             format!("{}\n{}", self.summary, self.detail)
         };
+        if let Some(status) = context {
+            text.push_str("\n\n");
+            text.push_str(status);
+        }
         if self.images.is_empty() {
             return Value::String(text);
         }

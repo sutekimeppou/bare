@@ -374,6 +374,7 @@ impl Agent {
                 tier,
             } = result?;
             self.context.accept_edit()?;
+            let input_tokens = usage.as_ref().map(|u| u.input_tokens).filter(|n| *n > 0);
             if let Some(usage) = usage {
                 self.usage.model.clone_from(&self.session.info.model);
                 self.usage.total_input += usage.input_tokens;
@@ -408,7 +409,14 @@ impl Agent {
                     .as_str()
                     .context("OpenAI returned a tool call without an ID")?;
                 let (code, result) = self.execute(call, cancel).await;
-                results.push(json!({"type": "function_call_output", "call_id": id, "output": result.output()}));
+                let context = input_tokens.map(|input| {
+                    context_status(input, self.openai.context_window(&self.session.info.model))
+                });
+                results.push(json!({
+                    "type": "function_call_output",
+                    "call_id": id,
+                    "output": result.output(context.as_deref()),
+                }));
                 self.record(Entry::Activity {
                     summary: result.summary,
                     detail: result.detail,
@@ -448,11 +456,9 @@ impl Agent {
         let prompt = format!(
             "The current working directory is {}. The user can see your replies and activity summaries. \
              Python is available for local work. Each Python call starts a fresh process.\n\n\
-             Your editable model context is {}. When you finish a phase of work and the transcript still contains \
-             superseded plans or tool output you no longer need, prune those items before starting the next phase. \
-             Keep enough context to resume: the user's requirements, decisions still in effect, evidence you'll \
-             rely on, and remaining work. Keep tool calls paired with their results. Bare uses the edited transcript \
-             on the next request.\n\n\
+             You are responsible for managing your context. You can edit it directly at {}. \
+             Prune or summarize when tool outputs consume a substantial portion of your context or as \
+             context usage approaches 85–90%.\n\n\
              To add an image, call image(path), or add an input_image part with a data URL to a user message's \
              content array in the transcript.",
             self.session.info.cwd.display(),
@@ -584,6 +590,28 @@ impl Agent {
             Err(error) => ToolResult::message("Python failed", format!("{error:#}")),
         };
         (Some(args.code), result)
+    }
+}
+
+fn context_status(input: u64, window: Option<u64>) -> String {
+    fn count(n: u64) -> String {
+        let mut digits = n.to_string();
+        for index in (1..digits.len()).rev().skip(2).step_by(3) {
+            digits.insert(index, ',');
+        }
+        digits
+    }
+
+    let used = count(input);
+    match window {
+        Some(limit) => {
+            let percent = input as f64 * 100.0 / limit as f64;
+            format!(
+                "Context (last request): {used} / {} tokens ({percent:.1}%)",
+                count(limit)
+            )
+        }
+        None => format!("Context (last request): {used} tokens"),
     }
 }
 

@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -36,6 +38,7 @@ pub enum ResponseDelta {
 pub struct OpenAi {
     client: Client,
     catalog_path: PathBuf,
+    context_windows: RwLock<HashMap<String, u64>>,
     pub auth: Auth,
 }
 
@@ -108,6 +111,7 @@ impl OpenAi {
         Ok(Self {
             client,
             catalog_path,
+            context_windows: RwLock::default(),
             auth,
         })
     }
@@ -116,6 +120,21 @@ impl OpenAi {
         self.auth.login().await?;
         let _ = std::fs::remove_file(&self.catalog_path);
         Ok(())
+    }
+
+    fn update_context_windows(&self, models: &[Model]) {
+        let windows = models
+            .iter()
+            .filter_map(|model| {
+                let limit = model.context_window.filter(|limit| *limit > 0)?;
+                Some((model.slug.clone(), limit))
+            })
+            .collect();
+        *self.context_windows.write().unwrap() = windows;
+    }
+
+    pub fn context_window(&self, model: &str) -> Option<u64> {
+        self.context_windows.read().unwrap().get(model).copied()
     }
 
     pub fn cached_models(&self) -> (Vec<Model>, bool) {
@@ -128,6 +147,7 @@ impl OpenAi {
                 .ok()
                 .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|age| age < CATALOG_MAX_AGE);
+        self.update_context_windows(&models);
         (models, fresh)
     }
 
@@ -156,6 +176,7 @@ impl OpenAi {
                     .is_none_or(|visibility| visibility == "list")
             })
             .collect();
+        self.update_context_windows(&models);
         let _ = write_json(&self.catalog_path, &models);
         Ok(models)
     }
