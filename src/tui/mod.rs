@@ -1162,6 +1162,7 @@ impl View {
                 self.finish_settings_change();
                 self.flash = Some(error);
             }
+            agent::Event::MetricsError(error) => self.flash = Some(error),
             agent::Event::Forked(id) => {
                 self.info.id = id;
                 self.top = None;
@@ -2210,17 +2211,34 @@ impl View {
                     Line::from("/ opens the command menu · Shift+Tab cycles reasoning effort"),
                 ],
             ),
-            Overlay::Session => (
-                " Session ",
-                vec![
+            Overlay::Session => {
+                let usage = &self.usage;
+                let mut lines = vec![
                     Line::from(self.info.id.to_string()),
                     Line::from(clean(&self.info.cwd.display().to_string())),
                     Line::from(format!(
-                        "{} input · {} output tokens recorded",
-                        self.usage.total_input, self.usage.total_output
+                        "{} input, {} output tokens",
+                        usage.total_input, usage.total_output
                     )),
-                ],
-            ),
+                ];
+                let reported = usage.cache_reported_input;
+                if reported > 0 {
+                    let cached = usage.total_cached;
+                    let fresh = reported.saturating_sub(cached);
+                    let percent = 100.0 * cached as f64 / reported as f64;
+                    lines.push(Line::from(format!(
+                        "{cached} cached ({percent:.1}%), {fresh} fresh"
+                    )));
+                    if reported < usage.total_input {
+                        lines.push(Line::from(format!(
+                            "Cache data available for {reported} input tokens"
+                        )));
+                    }
+                } else if usage.total_input > 0 {
+                    lines.push(Line::from("Cache data unavailable"));
+                }
+                (" Session ", lines)
+            }
             Overlay::History(selected) => {
                 let start = (selected + 1).saturating_sub(max_rows);
                 let mut lines: Vec<_> = self

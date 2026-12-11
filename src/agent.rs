@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -18,7 +18,9 @@ use crate::openai::{
 };
 use crate::resources::{Resources, Skill};
 use crate::runner::{self, ToolResult};
-use crate::session::{Entry, ModelContext, Rewound, Session, SessionInfo, SessionUsage};
+use crate::session::{
+    ContextEdit, Entry, ModelContext, Rewound, Session, SessionInfo, SessionUsage,
+};
 
 pub type Steering = Arc<Mutex<VecDeque<Prompt>>>;
 
@@ -55,6 +57,7 @@ pub enum Event {
         effort: Option<String>,
     },
     SettingsError(String),
+    MetricsError(String),
     Forked(Uuid),
     ResumeResult(Box<Result<Resumed>>),
     Rewound(Rewound),
@@ -240,11 +243,31 @@ impl Agent {
         Ok(())
     }
 
-    fn reload(&mut self) -> Result<()> {
-        if let Some(text) = self.context.reload()? {
-            self.record(Entry::Notice { text })?;
+    fn metric(&self, event: Value) -> bool {
+        if let Err(err) = self.session.metric(&event) {
+            self.emit(Event::MetricsError(format!(
+                "Could not save metrics: {err:#}"
+            )));
+            return false;
         }
-        Ok(())
+        true
+    }
+
+    fn reload(&mut self) -> Result<()> {
+        let text = match self.context.reload()? {
+            None => return Ok(()),
+            Some(ContextEdit::Ignored(error)) => format!("Ignored transcript edit: {error}"),
+            Some(ContextEdit::Loaded { before, after }) => {
+                self.metric(json!({
+                    "type": "context_edit",
+                    "timestamp_ms": timestamp_ms(),
+                    "items_before": before,
+                    "items_after": after,
+                }));
+                format!("Loaded transcript edit ({before} → {after} items).")
+            }
+        };
+        self.record(Entry::Notice { text })
     }
 
     fn fork(&mut self) -> Result<()> {
@@ -262,7 +285,9 @@ impl Agent {
     }
 
     fn fork_snapshot(&mut self) -> Result<()> {
-        let (session, context) = self.session.fork(&self.root, &self.context, &self.usage)?;
+        let (session, context) = self.session.fork(&self.root, &self.context)?;
+        self.usage = SessionUsage::default();
+        self.emit(Event::Usage(self.usage.clone()));
         self.session = session;
         self.context = context;
         self.emit(Event::Forked(self.session.info.id));
@@ -318,10 +343,11 @@ impl Agent {
         Ok(())
     }
 
-    fn append_prompt(&mut self, prompt: Prompt) -> Result<()> {
+    fn append_prompt(&mut self, prompt: Prompt) -> Result<Uuid> {
         let expanded = self.resources.expand_skill(&prompt.text)?;
-        let prompt_id = Some(Uuid::new_v4());
-        let message = prompt.message(expanded.as_deref().unwrap_or(&prompt.text), prompt_id)?;
+        let prompt_id = Uuid::new_v4();
+        let message =
+            prompt.message(expanded.as_deref().unwrap_or(&prompt.text), Some(prompt_id))?;
         self.prepare_write()?;
         let images = prompt
             .images
@@ -330,10 +356,11 @@ impl Agent {
             .collect::<Result<Vec<_>>>()?;
         self.record(Entry::User {
             text: prompt.text,
-            prompt_id,
+            prompt_id: Some(prompt_id),
             images,
         })?;
-        self.context.append(vec![message])
+        self.context.append(vec![message])?;
+        Ok(prompt_id)
     }
 
     async fn turn(
@@ -344,7 +371,7 @@ impl Agent {
         commands: &mut UnboundedReceiver<Command>,
         deferred: &mut Option<Command>,
     ) -> Result<Outcome> {
-        self.append_prompt(prompt)?;
+        let mut prompt_id = self.append_prompt(prompt)?;
         let mut work_since = Instant::now();
 
         loop {
@@ -359,31 +386,47 @@ impl Agent {
                 }
             }
             self.emit(Event::Status(Some("Waiting")));
+            let timestamp = timestamp_ms();
+            let started = Instant::now();
             let result = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => {
-                    self.emit(Event::ClearDraft);
-                    self.record(Entry::Notice { text: "Stopped the response.".to_owned() })?;
-                    return Ok(Outcome::Cancelled);
-                }
-                result = self.request() => result,
+                _ = cancel.cancelled() => None,
+                result = self.request() => Some(result),
+            };
+            let (status, response) = match &result {
+                Some(Ok(response)) => ("completed", Some(response)),
+                Some(Err(_)) => ("failed", None),
+                None => ("cancelled", None),
+            };
+            let recorded = self.metric(json!({
+                "type": "model_call",
+                "timestamp_ms": timestamp,
+                "duration_ms": started.elapsed().as_millis(),
+                "prompt_id": prompt_id,
+                "model": self.session.info.model,
+                "reasoning_effort": self.settings.reasoning_effort,
+                "tier": response.and_then(|r| r.tier.as_ref()),
+                "status": status,
+                "usage": response.and_then(|r| r.usage.as_ref()),
+            }));
+            let Some(result) = result else {
+                self.emit(Event::ClearDraft);
+                self.record(Entry::Notice {
+                    text: "Stopped the response.".to_owned(),
+                })?;
+                return Ok(Outcome::Cancelled);
             };
             let Response {
                 mut items,
                 usage,
                 tier,
             } = result?;
-            self.context.accept_edit()?;
             let input_tokens = usage.as_ref().map(|u| u.input_tokens).filter(|n| *n > 0);
-            if let Some(usage) = usage {
-                self.usage.model.clone_from(&self.session.info.model);
-                self.usage.total_input += usage.input_tokens;
-                self.usage.total_output += usage.output_tokens;
-                self.usage.last = usage;
-                self.usage.tier = tier;
-                self.session.save_usage(&self.usage)?;
+            if recorded && let Some(usage) = usage {
+                self.usage.add(&self.session.info.model, usage, tier);
                 self.emit(Event::Usage(self.usage.clone()));
             }
+            self.context.accept_edit()?;
 
             let has_calls = items.iter().any(|item| item["type"] == "function_call");
             for (text, commentary) in assistant_messages(&items, has_calls) {
@@ -446,7 +489,7 @@ impl Agent {
             // The assistant's tool call and result must precede the steering message.
             let next = steering.lock().unwrap().pop_front();
             if let Some(prompt) = next {
-                self.append_prompt(prompt)?;
+                prompt_id = self.append_prompt(prompt)?;
                 work_since = Instant::now();
             }
         }
@@ -613,6 +656,13 @@ fn context_status(input: u64, window: Option<u64>) -> String {
         }
         None => format!("Context (last request): {used} tokens"),
     }
+}
+
+fn timestamp_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
 }
 
 fn take_work_time(since: &mut Instant) -> u64 {

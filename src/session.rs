@@ -131,7 +131,8 @@ impl Session {
             writer: Some(writer),
             journal_bytes: 0,
         };
-        let repaired = session.repair_journal_tail()?;
+        let repaired = session.repair_tail::<Entry>("journal.jsonl")?;
+        session.repair_tail::<Metric>("metrics.jsonl")?;
         session.journal_bytes = session.journal_len()?;
         session.recover_rewind()?;
         if repaired {
@@ -300,8 +301,8 @@ impl Session {
         ))
     }
 
-    fn repair_journal_tail(&self) -> Result<bool> {
-        let path = self.dir.join("journal.jsonl");
+    fn repair_tail<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<bool> {
+        let path = self.dir.join(name);
         let mut file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -333,7 +334,7 @@ impl Session {
         }
 
         let mut file = OpenOptions::new().append(true).open(&path)?;
-        if serde_json::from_slice::<Entry>(&line).is_ok() {
+        if serde_json::from_slice::<T>(&line).is_ok() {
             file.write_all(b"\n")?;
             Ok(false)
         } else {
@@ -365,6 +366,16 @@ impl Session {
     }
 
     pub fn record(&mut self, entry: &Entry) -> Result<()> {
+        self.journal_bytes = self.append_line("journal.jsonl", entry)?;
+        Ok(())
+    }
+
+    pub fn metric(&self, event: &Value) -> Result<()> {
+        self.append_line("metrics.jsonl", event)?;
+        Ok(())
+    }
+
+    fn append_line(&self, name: &str, entry: &impl Serialize) -> Result<u64> {
         ensure!(
             self.writer.is_some(),
             "Cannot append without session ownership"
@@ -374,15 +385,14 @@ impl Session {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.dir.join("journal.jsonl"))?;
+            .open(self.dir.join(name))?;
         let start = file.metadata()?.len();
         if let Err(error) = file.write_all(&line) {
             file.set_len(start)
                 .context("Could not undo a partial journal append")?;
             return Err(error.into());
         }
-        self.journal_bytes = start + line.len() as u64;
-        Ok(())
+        Ok(start + line.len() as u64)
     }
 
     pub fn save_image(&self, image: &Image) -> Result<SavedImage> {
@@ -397,16 +407,23 @@ impl Session {
     }
 
     pub fn usage(&self) -> Result<SessionUsage> {
-        let path = self.dir.join("usage.json");
-        if path.exists() {
-            read_json(&path)
-        } else {
-            Ok(SessionUsage::default())
+        let mut totals = SessionUsage::default();
+        let path = self.dir.join("metrics.jsonl");
+        if path.try_exists()? {
+            for line in BufReader::new(File::open(path)?).lines() {
+                match serde_json::from_str::<Metric>(&line?)? {
+                    Metric::ModelCall {
+                        model,
+                        usage: Some(usage),
+                        tier,
+                    } => totals.add(&model, usage, tier),
+                    Metric::Rewind => totals.clear_last(),
+                    _ => {}
+                }
+            }
         }
-    }
 
-    pub fn save_usage(&self, usage: &SessionUsage) -> Result<()> {
-        write_json(&self.dir.join("usage.json"), usage)
+        Ok(totals)
     }
 
     pub fn context(&self) -> Result<ModelContext> {
@@ -516,27 +533,16 @@ impl Session {
         usage: &mut SessionUsage,
     ) -> Result<()> {
         let transcript = stage_json(&context.path(), &Transcript { items: &items })?;
-        let mut updated_usage = usage.clone();
-        updated_usage.last = Usage::default();
-        updated_usage.tier = None;
-        let usage_path = self.dir.join("usage.json");
-        let usage_file = stage_json(&usage_path, &updated_usage)?;
-
         context.persist_editable(transcript)?;
         context.items = items;
         context.remove_backup()?;
         context.fallback = None;
-        usage_file.persist(usage_path)?;
-        *usage = updated_usage;
+        self.metric(&json!({"type": "rewind"}))?;
+        usage.clear_last();
         self.record(&Entry::Rewind { keep })
     }
 
-    pub fn fork(
-        &self,
-        root: &Path,
-        context: &ModelContext,
-        usage: &SessionUsage,
-    ) -> Result<(Self, ModelContext)> {
+    pub fn fork(&self, root: &Path, context: &ModelContext) -> Result<(Self, ModelContext)> {
         let info = SessionInfo {
             id: Uuid::new_v4(),
             forked_from: Some(self.info.id),
@@ -555,7 +561,6 @@ impl Session {
                 "Incomplete session journal"
             );
         }
-        session.save_usage(usage)?;
 
         let images = self.dir.join("images");
         if images.exists() {
@@ -579,13 +584,59 @@ impl Session {
     }
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Metric {
+    ModelCall {
+        model: String,
+        usage: Option<Usage>,
+        tier: Option<String>,
+    },
+    Rewind,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Default)]
 pub struct SessionUsage {
     pub model: String,
     pub last: Usage,
     pub tier: Option<String>,
     pub total_input: u64,
     pub total_output: u64,
+    pub total_cached: u64,
+    // Some responses have no cache breakdown.
+    pub cache_reported_input: u64,
+    pub total_reasoning: u64,
+}
+
+impl SessionUsage {
+    fn clear_last(&mut self) {
+        self.last = Usage::default();
+        self.tier = None;
+    }
+
+    pub fn add(&mut self, model: &str, usage: Usage, tier: Option<String>) {
+        model.clone_into(&mut self.model);
+        self.total_input += usage.input_tokens;
+        self.total_output += usage.output_tokens;
+        if let Some(cached) = usage
+            .input_tokens_details
+            .as_ref()
+            .and_then(|d| d.cached_tokens)
+            && cached <= usage.input_tokens
+        {
+            self.cache_reported_input += usage.input_tokens;
+            self.total_cached += cached;
+        }
+        self.total_reasoning += usage
+            .output_tokens_details
+            .as_ref()
+            .and_then(|d| d.reasoning_tokens)
+            .unwrap_or(0);
+        self.last = usage;
+        self.tier = tier;
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -610,6 +661,11 @@ impl FileStamp {
             changed: (metadata.ctime(), metadata.ctime_nsec()),
         }
     }
+}
+
+pub enum ContextEdit {
+    Loaded { before: usize, after: usize },
+    Ignored(String),
 }
 
 pub struct ModelContext {
@@ -675,7 +731,7 @@ impl ModelContext {
         Ok(Some((transcript.items, stamp)))
     }
 
-    pub fn reload(&mut self) -> Result<Option<String>> {
+    pub fn reload(&mut self) -> Result<Option<ContextEdit>> {
         match self.read_editable() {
             Ok(Some((items, stamp))) => {
                 if items == self.items {
@@ -693,10 +749,10 @@ impl ModelContext {
                 let old_count = old.len();
                 self.fallback.get_or_insert(old);
                 self.stamp = Some(stamp);
-                Ok(Some(format!(
-                    "Loaded transcript edit ({old_count} → {} items).",
-                    self.items.len()
-                )))
+                Ok(Some(ContextEdit::Loaded {
+                    before: old_count,
+                    after: self.items.len(),
+                }))
             }
             Ok(None) => Ok(None),
             Err(err) => {
@@ -705,7 +761,7 @@ impl ModelContext {
                 if self.fallback.is_none() {
                     self.remove_backup()?;
                 }
-                Ok(Some(format!("Ignored transcript edit: {err:#}")))
+                Ok(Some(ContextEdit::Ignored(format!("{err:#}"))))
             }
         }
     }

@@ -70,6 +70,18 @@ impl ReasoningLevel {
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub input_tokens_details: Option<InputDetails>,
+    pub output_tokens_details: Option<OutputDetails>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct InputDetails {
+    pub cached_tokens: Option<u64>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct OutputDetails {
+    pub reasoning_tokens: Option<u64>,
 }
 
 pub struct Response {
