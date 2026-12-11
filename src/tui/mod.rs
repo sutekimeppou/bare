@@ -43,10 +43,10 @@ use uuid::Uuid;
 use self::composer::Composer;
 use self::highlight::Highlighter;
 use self::input::{Input, InputEvent, KittyInput};
-use self::screen::{Screen, paint_retained_row};
+use self::screen::{Links, Screen, paint_retained_row};
 use self::smooth_scroll::{FRAME_INTERVAL, SmoothScroll};
 use self::status::Status;
-use self::timeline::{Row, Timeline, ToolToggle, clean, decoration};
+use self::timeline::{Link, Row, Timeline, ToolToggle, clean, decoration};
 use crate::agent::{self, Command, Outcome, Steering};
 use crate::attachments::{self, Image, Prompt};
 use crate::commands::{Builtin, CommandItem, menu_items};
@@ -433,7 +433,7 @@ impl View {
                         }
                     }
                     if immediate {
-                        terminal.draw(|frame, output| self.draw(frame, smooth_scroll, output))?;
+                        terminal.draw(|frame, links, output| self.draw(frame, links, smooth_scroll, output))?;
                         dirty = false;
                     } else if dragging {
                         // The highlight is already on screen. Only drag-to-scroll
@@ -475,7 +475,7 @@ impl View {
                     self.scroll_frame(terminal, smooth_scroll)?;
                 }
                 _ = redraw.tick(), if dirty => {
-                    terminal.draw(|frame, output| self.draw(frame, smooth_scroll, output))?;
+                    terminal.draw(|frame, links, output| self.draw(frame, links, smooth_scroll, output))?;
                     dirty = false;
                 }
             }
@@ -496,7 +496,7 @@ impl View {
             self.scroll,
             row,
             |output| smooth_scroll.apply_step(output, step),
-            |buffer, area, first| self.draw_chat(buffer, area, first),
+            |buffer, links, area, first| self.draw_chat(buffer, links, area, first),
         )?;
         self.scroll = row;
         Ok(())
@@ -532,7 +532,9 @@ impl View {
             chat.width,
             (end - start + 1) as u16,
         );
-        terminal.redraw_rows(area, |buffer| self.draw_chat(buffer, area, first + start))
+        terminal.redraw_rows(area, |buffer, links| {
+            self.draw_chat(buffer, links, area, first + start);
+        })
     }
 
     fn on_input(
@@ -1333,8 +1335,8 @@ impl View {
                     && let Some(drag) = &self.drag
                     && in_chat
                     && drag.position == (row, column)
-                    && let Some(link) = self.timeline.link(row, column)
-                    && let Err(error) = open_link(&self.info.cwd, link)
+                    && let Some(Link::File(path)) = self.timeline.link(row, column)
+                    && let Err(error) = open_file_link(&self.info.cwd, path)
                 {
                     self.flash = Some(error.to_string());
                 }
@@ -1512,6 +1514,7 @@ impl View {
     fn draw(
         &mut self,
         frame: &mut Frame,
+        links: &mut Links,
         smooth_scroll: &mut SmoothScroll,
         output: &mut impl io::Write,
     ) -> io::Result<Option<Position>> {
@@ -1592,25 +1595,34 @@ impl View {
         self.scroll = row;
         if let Some(retained) = retained {
             retained.refresh(output, |output, area, first| {
-                paint_retained_row(output, area, |buffer| self.draw_chat(buffer, area, first))
+                paint_retained_row(output, area, |buffer, links| {
+                    self.draw_chat(buffer, links, area, first);
+                })
             })?;
         }
 
-        self.draw_chat(frame.buffer_mut(), chat, self.scroll);
+        self.draw_chat(frame.buffer_mut(), links, chat, self.scroll);
         let cursor = self.composer.draw(frame, input, self.overlay.is_none());
         draw_footer(frame, footer, self.status_line(), self.status);
         if let Some(overlay) = self.overlay {
-            self.draw_overlay(frame, chat, overlay);
+            self.draw_overlay(frame, links, chat, overlay);
         }
         Ok(cursor)
     }
 
-    fn draw_chat(&self, buffer: &mut Buffer, area: Rect, first: usize) {
+    fn draw_chat(&self, buffer: &mut Buffer, links: &mut Links, area: Rect, first: usize) {
+        if area.is_empty() {
+            return;
+        }
+
         let selection = self.drag.as_ref().and_then(Drag::range);
         for (y, row) in (area.top()..area.bottom()).zip(self.timeline.rows.iter().skip(first)) {
+            let start = buffer.index_of(area.x, y);
+            let row_links = &mut links[start..start + usize::from(area.width)];
             row.draw(
                 buffer,
                 Rect::new(area.x, y, area.width, 1),
+                row_links,
                 &self.timeline.copied,
                 selection.as_ref(),
             );
@@ -2143,7 +2155,7 @@ impl View {
         clean(&parts.join(" "))
     }
 
-    fn draw_overlay(&self, frame: &mut Frame, chat: Rect, overlay: Overlay) {
+    fn draw_overlay(&self, frame: &mut Frame, links: &mut Links, chat: Rect, overlay: Overlay) {
         if chat.height < 3 || chat.width < 4 {
             return;
         }
@@ -2156,8 +2168,9 @@ impl View {
                     Line::from("Enter send · Shift+Enter / Ctrl+J newline"),
                     Line::from("Esc stop · F10 quit"),
                     Line::from("Ctrl+C clear draft or quit if empty"),
-                    Line::from("Drag to copy chat text · Ctrl+C copy again · Click to open links"),
-                    Line::from("Ctrl+V paste image or text · Drop an image file to attach"),
+                    Line::from("Drag to copy chat text; Ctrl+C copies again"),
+                    Line::from("Use terminal shortcuts to open web links and paste text"),
+                    Line::from("Ctrl+V pastes from the host; drop an image file to attach"),
                     Line::from("Page Up / Down scroll · Ctrl+End latest · Up / Down recall"),
                     Line::from("/ opens the command menu · Shift+Tab cycles reasoning effort"),
                 ],
@@ -2205,6 +2218,11 @@ impl View {
             width,
             height,
         );
+        for y in area.top()..area.bottom() {
+            let start = frame.buffer_mut().index_of(area.x, y);
+            links[start..start + usize::from(area.width)].fill(None);
+        }
+
         frame.render_widget(Clear, area);
         frame.render_widget(
             Paragraph::new(Text::from(lines)).block(Block::bordered().title(title)),
@@ -2570,14 +2588,8 @@ fn tokens(count: u64) -> String {
     }
 }
 
-fn open_link(cwd: &Path, link: &str) -> Result<()> {
-    if link.chars().any(char::is_control) {
-        bail!("Invalid link");
-    }
+fn open_file_link(cwd: &Path, link: &str) -> Result<()> {
     let path = match reqwest::Url::parse(link) {
-        Ok(url) if matches!(url.scheme(), "http" | "https" | "mailto") => {
-            return open::that_detached(url.as_str()).context("Could not open link");
-        }
         Ok(url) if url.scheme() == "file" => url
             .to_file_path()
             .map_err(|()| anyhow::anyhow!("Invalid file link"))?,

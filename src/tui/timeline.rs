@@ -10,11 +10,35 @@ use ratatui::style::{Color, Style};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::screen::Links;
+
 #[derive(Clone)]
 pub struct Run {
     pub text: String,
     pub style: Style,
-    pub link: Option<Rc<str>>,
+    pub link: Option<Link>,
+}
+
+#[derive(Clone)]
+pub enum Link {
+    Terminal(Rc<str>),
+    File(Rc<str>),
+}
+
+impl Link {
+    pub fn parse(target: &str) -> Option<Self> {
+        if target.is_empty() || target.chars().any(char::is_control) {
+            return None;
+        }
+        match reqwest::Url::parse(target) {
+            Ok(url) if matches!(url.scheme(), "http" | "https" | "mailto") => {
+                Some(Self::Terminal(Rc::from(url.as_str())))
+            }
+            Ok(url) if url.scheme() == "file" => Some(Self::File(Rc::from(target))),
+            Err(_) => Some(Self::File(Rc::from(target))),
+            _ => None,
+        }
+    }
 }
 
 impl Run {
@@ -39,11 +63,11 @@ impl Run {
                 && text.split_once("://").is_some_and(|(scheme, _)| {
                     scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
                 });
-            if is_web_url {
+            if is_web_url && let Some(link @ Link::Terminal(_)) = Link::parse(text) {
                 Self {
                     text: text.into(),
                     style: style.fg(Color::Blue).underlined(),
-                    link: Some(Rc::from(text)),
+                    link: Some(link),
                 }
             } else {
                 Self::new(text, style)
@@ -61,7 +85,7 @@ pub struct Span {
     text: SpanText,
     pub width: usize,
     style: Style,
-    link: Option<Rc<str>>,
+    link: Option<Link>,
 }
 
 pub fn decoration(text: &str, style: Style) -> Span {
@@ -142,6 +166,7 @@ impl Row {
         &self,
         buffer: &mut Buffer,
         area: Rect,
+        links: &mut Links,
         copied: &str,
         selection: Option<&Range<usize>>,
     ) {
@@ -153,6 +178,8 @@ impl Row {
             if x >= area.right() {
                 break;
             }
+            let start = x;
+            let mut end = x;
             let mut draw = |text: &str, style| {
                 for (index, part) in text.split('\t').enumerate() {
                     if index != 0 {
@@ -161,11 +188,13 @@ impl Row {
                             break;
                         }
                         x = buffer.set_stringn(x, area.y, "    ", 4, style).0;
+                        end = x;
                     }
                     let remaining = area.right().saturating_sub(x);
                     x = buffer
                         .set_stringn(x, area.y, part, remaining.into(), style)
                         .0;
+                    end = x;
                     if part.width() > remaining.into() {
                         x = area.right();
                         break;
@@ -188,6 +217,10 @@ impl Row {
                         draw(&copied[range.clone()], span.style);
                     }
                 }
+            }
+            if let Some(Link::Terminal(uri)) = &span.link {
+                links[usize::from(start - area.x)..usize::from(end - area.x)]
+                    .fill(Some(uri.clone()));
             }
         }
     }
@@ -310,12 +343,12 @@ impl Timeline {
         columns.contains(&col).then_some(*toggle)
     }
 
-    pub fn link(&self, row: usize, col: usize) -> Option<&str> {
+    pub fn link(&self, row: usize, col: usize) -> Option<&Link> {
         let mut end = 0;
         for span in &self.rows.get(row)?.spans {
             end += span.width;
             if col < end {
-                return span.link.as_deref();
+                return span.link.as_ref();
             }
         }
         None

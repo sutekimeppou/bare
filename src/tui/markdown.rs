@@ -1,5 +1,3 @@
-use std::rc::Rc;
-
 use pulldown_cmark::{
     Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd, TextMergeStream,
 };
@@ -7,7 +5,7 @@ use ratatui::style::{Color, Style};
 use unicode_width::UnicodeWidthStr as _;
 
 use super::highlight::Highlighter;
-use super::timeline::{Row, Run, Span, Timeline, decoration};
+use super::timeline::{Link, Row, Run, Span, Timeline, decoration};
 
 pub fn render(document: &mut Timeline, text: &str, columns: usize) {
     let start = document.rows.len();
@@ -45,7 +43,7 @@ struct Renderer<'a> {
     columns: usize,
     quotes: usize,
     styles: Vec<Style>,
-    link: Option<Rc<str>>,
+    link: Option<Link>,
     table: Option<Table>,
     line: Vec<Run>,
     lists: Vec<Option<u64>>,
@@ -102,8 +100,13 @@ impl Renderer<'_> {
             Tag::Strong => self.style(Style::default().bold()),
             Tag::Strikethrough => self.style(Style::default().crossed_out()),
             Tag::Link { dest_url, .. } => {
-                self.link = Some(Rc::from(dest_url.as_ref()));
-                self.style(Style::default().fg(Color::Blue).underlined());
+                self.link = Link::parse(&dest_url);
+                let style = if self.link.is_some() {
+                    Style::default().fg(Color::Blue).underlined()
+                } else {
+                    Style::default()
+                };
+                self.style(style);
             }
             Tag::BlockQuote(_) => {
                 self.flush();
