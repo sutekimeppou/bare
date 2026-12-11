@@ -1411,7 +1411,8 @@ impl View {
         self.unsent = None;
         self.flash = match bytes {
             Ok(bytes) => {
-                (!self.composer.attach(bytes)).then(|| "Up to three images per prompt".into())
+                self.composer.attach(bytes);
+                None
             }
             Err(error) => Some(error.to_string()),
         };

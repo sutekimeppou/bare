@@ -7,7 +7,7 @@ use ratatui::style::{Color, Style};
 use ratatui::widgets::Widget;
 use ratatui_textarea::{CursorMove, DataCursor, Input, Key, TextArea, WrapMode};
 
-use crate::attachments::{Image, MAX_IMAGES, Prompt, marker};
+use crate::attachments::{Image, Prompt, marker};
 
 const MAX_ROWS: u16 = 6;
 const BACKGROUND: Color = Color::Rgb(33, 33, 35);
@@ -81,20 +81,16 @@ impl Composer {
         }
     }
 
-    pub fn attach(&mut self, bytes: Vec<u8>) -> bool {
+    pub fn attach(&mut self, bytes: Vec<u8>) {
         // Removing a label removes its attachment when the prompt is sent.
         let text = self.input.lines().join("\n");
         self.images
             .retain(|image| text.contains(&marker(image.number)));
-        if self.images.len() >= MAX_IMAGES {
-            return false;
-        }
         let number = (1..)
             .find(|number| !text.contains(&marker(*number)))
             .unwrap_or(1);
         self.input.insert_str(marker(number));
         self.images.push(Image { number, bytes });
-        true
     }
 
     pub fn input(&mut self, key: impl Into<Input>) -> bool {

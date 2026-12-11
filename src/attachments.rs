@@ -20,7 +20,6 @@ const MAX_SOURCE_PIXELS: u64 = 40_000_000;
 const MAX_DIMENSION: u32 = 2048;
 const PATCH_SIZE: u32 = 32;
 const MAX_PATCHES: u32 = 2500;
-pub const MAX_IMAGES: usize = 3;
 pub const PROMPT_ID: &str = "_bare_prompt_id";
 
 #[derive(Clone)]
