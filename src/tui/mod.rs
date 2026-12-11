@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use crossterm::clipboard::CopyToClipboard;
 use crossterm::cursor::Show;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
@@ -1356,12 +1357,8 @@ impl View {
         let Some(text) = self.timeline.copied.get(range) else {
             return false;
         };
-        let text = text.to_owned();
         self.flash = Some(
-            match self
-                .clipboard()
-                .and_then(|clipboard| Ok(clipboard.set_text(text)?))
-            {
+            match execute!(stdout(), CopyToClipboard::to_clipboard_from(text)) {
                 Ok(()) => "Copied to clipboard".into(),
                 Err(error) => format!("Could not copy: {error}"),
             },
