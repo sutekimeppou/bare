@@ -388,10 +388,11 @@ impl Agent {
             self.emit(Event::Status(Some("Waiting")));
             let timestamp = timestamp_ms();
             let started = Instant::now();
+            let mut first_token = None;
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
-                result = self.request() => Some(result),
+                result = self.request(&mut first_token) => Some(result),
             };
             let (status, response) = match &result {
                 Some(Ok(response)) => ("completed", Some(response)),
@@ -402,6 +403,7 @@ impl Agent {
                 "type": "model_call",
                 "timestamp_ms": timestamp,
                 "duration_ms": started.elapsed().as_millis(),
+                "ttft_ms": first_token.map(|t| t.duration_since(started).as_millis()),
                 "prompt_id": prompt_id,
                 "model": self.session.info.model,
                 "reasoning_effort": self.settings.reasoning_effort,
@@ -521,9 +523,9 @@ impl Agent {
         prompt
     }
 
-    async fn request(&mut self) -> Result<Response> {
+    async fn request(&mut self, first_token: &mut Option<Instant>) -> Result<Response> {
         self.mcp.collect_connections().await;
-        let error = match self.request_items(self.context.items()).await {
+        let error = match self.request_items(self.context.items(), first_token).await {
             Err(error) if error.is::<RejectedTranscript>() => error,
             result => return result,
         };
@@ -533,7 +535,7 @@ impl Agent {
 
         self.emit(Event::ClearDraft);
         self.emit(Event::Status(Some("Waiting")));
-        let Ok(response) = self.request_items(fallback).await else {
+        let Ok(response) = self.request_items(fallback, first_token).await else {
             return Err(error);
         };
 
@@ -549,10 +551,14 @@ impl Agent {
         Ok(response)
     }
 
-    async fn request_items(&self, items: &[Value]) -> Result<Response> {
+    async fn request_items(
+        &self,
+        items: &[Value],
+        first_token: &mut Option<Instant>,
+    ) -> Result<Response> {
         // Stay inside this request so completed tool calls aren't replayed.
         for (delay_secs, status) in STREAM_RETRIES {
-            match self.stream_response(items).await {
+            match self.stream_response(items, first_token).await {
                 Err(error) if error.is::<InterruptedStream>() => {
                     self.emit(Event::ClearDraft);
                     self.emit(Event::Status(Some(status)));
@@ -563,10 +569,14 @@ impl Agent {
             }
         }
 
-        self.stream_response(items).await
+        self.stream_response(items, first_token).await
     }
 
-    async fn stream_response(&self, items: &[Value]) -> Result<Response> {
+    async fn stream_response(
+        &self,
+        items: &[Value],
+        first_token: &mut Option<Instant>,
+    ) -> Result<Response> {
         let prompt = self.instructions();
         let mut activity = "Waiting";
         let mut set_activity = |label| {
@@ -581,6 +591,7 @@ impl Agent {
                 &self.settings,
                 &prompt,
                 items,
+                first_token,
                 |delta| match delta {
                     ResponseDelta::ReasoningStarted => set_activity("Thinking"),
                     ResponseDelta::ReasoningFinished => set_activity("Waiting"),

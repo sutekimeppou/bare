@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use eventsource_stream::{EventStreamError, Eventsource as _};
@@ -199,6 +199,7 @@ impl OpenAi {
         settings: &ModelSettings,
         prompt: &str,
         items: &[Value],
+        first_token: &mut Option<Instant>,
         mut delta: impl FnMut(ResponseDelta),
     ) -> Result<Response> {
         let token = self.auth.access_token().await?;
@@ -268,7 +269,15 @@ impl OpenAi {
             }
             let mut data: Value =
                 serde_json::from_str(&event.data).context("Invalid Responses stream event")?;
-            match data["type"].as_str().unwrap_or(&event.event) {
+            let kind = data["type"].as_str().unwrap_or(&event.event);
+            // Item creation can precede actual streamed content by several seconds.
+            if first_token.is_none()
+                && kind.ends_with(".delta")
+                && data["delta"].as_str().is_some_and(|text| !text.is_empty())
+            {
+                *first_token = Some(Instant::now());
+            }
+            match kind {
                 "response.output_item.added" if data["item"]["type"] == "reasoning" => {
                     delta(ResponseDelta::ReasoningStarted);
                 }
