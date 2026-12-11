@@ -626,10 +626,19 @@ impl View {
     fn resume_matches(&self, argument: &str) -> Vec<Completion<'static>> {
         let exact = Uuid::parse_str(argument).ok();
         let argument = argument.to_lowercase();
-        self.saved_chats
+        let chats = self
+            .saved_chats
             .iter()
             .flatten()
-            .filter(|chat| chat.info.id != self.info.id)
+            .filter(|chat| {
+                chat.info.id != self.info.id
+                    || (argument.is_empty()
+                        && self
+                            .saved_chats
+                            .iter()
+                            .flatten()
+                            .any(|other| other.info.forked_from == Some(self.info.id)))
+            })
             .filter_map(|chat| {
                 let id = chat.info.id.to_string();
                 let cwd = chat.info.cwd.to_string_lossy();
@@ -652,15 +661,23 @@ impl View {
                     label = format!("Untitled ({})", &id[..8]);
                 }
 
-                Some(Completion {
-                    label,
-                    description: "",
-                    size: Some(chat.journal_bytes),
-                    text: format!("/resume {id}"),
-                    accepts_arguments: false,
-                })
+                if chat.info.id == self.info.id {
+                    label.push_str(" (current)");
+                }
+                Some((
+                    chat.info.id,
+                    chat.info.forked_from,
+                    Completion {
+                        label,
+                        description: "",
+                        size: Some(chat.journal_bytes),
+                        text: format!("/resume {id}"),
+                        accepts_arguments: false,
+                    },
+                ))
             })
-            .collect()
+            .collect();
+        group_forks(chats)
     }
 
     fn current_model(&self) -> Option<&Model> {
@@ -2629,4 +2646,48 @@ fn draw_footer(frame: &mut Frame, footer: Rect, details_text: String, status: St
     .areas(footer);
     frame.render_widget(Line::from(details_text).dim(), details);
     frame.render_widget(activity, label);
+}
+// Matches arrive newest first. Insert each ancestor on first encounter so
+// activity in a fork moves its entire group up, without changing search results.
+fn group_forks(chats: Vec<(Uuid, Option<Uuid>, Completion<'static>)>) -> Vec<Completion<'static>> {
+    let parents: BTreeMap<_, _> = chats.iter().map(|(id, parent, _)| (*id, *parent)).collect();
+    let mut seen = HashSet::new();
+    let mut children: BTreeMap<Option<Uuid>, Vec<Uuid>> = BTreeMap::new();
+    let mut rows = BTreeMap::new();
+    for (id, _, row) in chats {
+        rows.insert(id, row);
+        let mut node = id;
+        let mut path = HashSet::new();
+        while seen.insert(node) {
+            path.insert(node);
+            let parent = parents[&node].filter(|p| parents.contains_key(p) && !path.contains(p));
+            children.entry(parent).or_default().push(node);
+            let Some(p) = parent else { break };
+            node = p;
+        }
+    }
+    let mut result = Vec::with_capacity(rows.len());
+    let mut stack = Vec::new();
+    let mut next = (None, String::new());
+    loop {
+        let (parent, prefix) = next;
+        if let Some(ids) = children.remove(&parent) {
+            let last = ids.len() - 1;
+            for (i, id) in ids.into_iter().enumerate().rev() {
+                stack.push((id, prefix.clone(), parent.is_some(), i == last));
+            }
+        }
+        let Some((id, mut prefix, is_fork, last)) = stack.pop() else {
+            break;
+        };
+        let mut row = rows.remove(&id).unwrap();
+        if is_fork {
+            let branch = if last { '└' } else { '├' };
+            row.label = format!("{prefix}{branch}─{}", row.label);
+            prefix.push_str(if last { "  " } else { "│ " });
+        }
+        result.push(row);
+        next = (Some(id), prefix);
+    }
+    result
 }
