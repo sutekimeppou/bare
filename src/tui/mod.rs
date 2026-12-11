@@ -1107,21 +1107,17 @@ impl View {
             agent::Event::Delta(text) => {
                 let was_empty = self.draft.is_empty();
                 self.draft.push_str(&text);
-                if was_empty
-                    && !self.draft.is_empty()
-                    && self.draft_phase == Some(MessagePhase::Commentary)
-                {
+                if was_empty && !self.draft.is_empty() {
                     self.relayout_trailing_work();
                 }
                 self.dirty_draft = true;
             }
             agent::Event::ClearDraft => {
-                let had_commentary =
-                    self.draft_phase == Some(MessagePhase::Commentary) && !self.draft.is_empty();
+                let had_draft = !self.draft.is_empty();
                 let was_final = self.draft_phase == Some(MessagePhase::FinalAnswer);
                 self.draft.clear();
                 self.draft_phase = None;
-                if had_commentary || was_final {
+                if had_draft || was_final {
                     self.relayout_trailing_work();
                 }
                 self.dirty_draft = true;
@@ -1768,17 +1764,17 @@ impl View {
                 if trailing.is_none() {
                     let first = self.timeline.rows.len();
                     tool_label(&mut self.timeline, "Commentary", toggle);
-                    apply_indent(&mut self.timeline, first, width);
+                    apply_rail(&mut self.timeline.rows[first..], width, Rail::Padding, None);
                 }
                 return;
             }
 
             let first = self.timeline.rows.len();
-            let rail_width = if width >= 3 { 2 } else { 0 };
-            let inner_width = width.saturating_sub(rail_width).max(1);
+            let inner_width = rail_content_width(width);
             if trailing.is_some() {
                 self.timeline.gap();
             }
+            let commentary_first = self.timeline.rows.len();
             if start != 0 {
                 self.timeline.ui(
                     "… Showing the latest part of the streaming reply",
@@ -1793,7 +1789,13 @@ impl View {
             for row in &mut self.timeline.rows[first..] {
                 row.tool_toggle = Some((0..inner_width, toggle));
             }
-            apply_rail(&mut self.timeline, first, width, toggle);
+            apply_rail(
+                &mut self.timeline.rows[first..],
+                width,
+                Rail::Straight,
+                Some(toggle),
+            );
+            close_rail(&mut self.timeline.rows[commentary_first..], width);
             return;
         }
 
@@ -1835,6 +1837,11 @@ impl View {
                 let messages = self.work_message_count(index, end);
                 let unsettled = self.work_is_unsettled(end);
                 let open = self.is_work_open(index, unsettled);
+                let live_commentary = end == self.history.len()
+                    && self.draft_phase == Some(MessagePhase::Commentary)
+                    && !self.draft.is_empty()
+                    && open;
+
                 Self::draw_work_block(
                     &self.expanded_tools,
                     &mut self.timeline,
@@ -1844,6 +1851,7 @@ impl View {
                     end,
                     messages,
                     open,
+                    live_commentary,
                 );
                 index = end;
                 continue;
@@ -1893,39 +1901,39 @@ impl View {
         end: usize,
         messages: usize,
         open: bool,
+        continues: bool,
     ) {
-        let inner_width = width.saturating_sub(if width >= 3 { 2 } else { 0 }).max(1);
         if messages == 0 {
-            let first = document.rows.len();
             Self::draw_tool_stretch(
                 expanded_tools,
                 document,
-                inner_width,
+                width,
                 start,
                 &history[start..end],
+                true,
             );
-            apply_indent(document, first, width);
             return;
         }
 
         let work_toggle = ToolToggle::Work(start);
         if !open {
-            let first = document.rows.len();
             let entries = &history[start..end];
+            let first = document.rows.len();
             summary_label(
                 document,
                 &work_summary(entries),
                 entries,
-                inner_width,
+                rail_content_width(width),
                 work_toggle,
             );
-            apply_indent(document, first, width);
+            apply_rail(&mut document.rows[first..], width, Rail::Padding, None);
             return;
         }
 
+        let inner_width = rail_content_width(width);
         let first = document.rows.len();
         let mut index = start;
-        let mut has_segment = false;
+        let mut endpoint = None;
         while index < end {
             if is_commentary(history, index) {
                 let Entry::Assistant { text, .. } = &history[index] else {
@@ -1933,15 +1941,31 @@ impl View {
                 };
                 let text = clean(text);
                 if !text.trim().is_empty() {
-                    let commentary_first = document.rows.len();
-                    if has_segment {
+                    let gap = document.rows.len();
+                    if gap > first {
                         document.gap();
                     }
+                    let segment = document.rows.len();
+
                     markdown::render(document, &text, inner_width);
-                    for row in &mut document.rows[commentary_first..] {
+                    for row in &mut document.rows[segment..] {
                         row.tool_toggle = Some((0..inner_width, work_toggle));
                     }
-                    has_segment = true;
+                    apply_rail(
+                        &mut document.rows[gap..segment],
+                        width,
+                        Rail::Straight,
+                        Some(work_toggle),
+                    );
+                    apply_rail(
+                        &mut document.rows[segment..],
+                        width,
+                        Rail::Branch,
+                        Some(work_toggle),
+                    );
+                    if segment < document.rows.len() {
+                        endpoint = Some(segment);
+                    }
                 }
                 index += 1;
             } else if is_grouped_activity(&history[index]) {
@@ -1949,23 +1973,41 @@ impl View {
                 while index < end && is_grouped_activity(&history[index]) {
                     index += 1;
                 }
-                Self::draw_tool_stretch(
+                let segment = document.rows.len();
+                let expanded = Self::draw_tool_stretch(
                     expanded_tools,
                     document,
                     inner_width,
                     stretch_start,
                     &history[stretch_start..index],
+                    false,
                 );
-                has_segment = true;
+                apply_rail(
+                    &mut document.rows[segment..],
+                    width,
+                    Rail::Straight,
+                    Some(work_toggle),
+                );
+                endpoint = (!expanded).then_some(segment);
             } else if let Entry::Notice { text } = &history[index] {
+                let segment = document.rows.len();
                 document.ui(&clean(text).replace('\n', " "), Style::default().dim());
-                has_segment = true;
+                apply_rail(
+                    &mut document.rows[segment..],
+                    width,
+                    Rail::Straight,
+                    Some(work_toggle),
+                );
+                endpoint = Some(segment);
                 index += 1;
             } else {
                 index += 1;
             }
         }
-        apply_rail(document, first, width, work_toggle);
+
+        if !continues && let Some(endpoint) = endpoint {
+            close_rail(&mut document.rows[endpoint..], width);
+        }
     }
 
     fn draw_tool_stretch(
@@ -1974,67 +2016,61 @@ impl View {
         width: usize,
         start: usize,
         entries: &[Entry],
-    ) {
+        top_level: bool,
+    ) -> bool {
         let group = ToolToggle::Group(start);
-        summary_label(document, &activity_summary(entries), entries, width, group);
-        if !expanded_tools.contains(&group) {
-            return;
+        let first = document.rows.len();
+        let inner_width = rail_content_width(width);
+        let summary_width = if top_level { inner_width } else { width };
+        summary_label(
+            document,
+            &activity_summary(entries),
+            entries,
+            summary_width,
+            group,
+        );
+        if top_level {
+            apply_rail(&mut document.rows[first..], width, Rail::Padding, None);
         }
-
-        if let [Entry::Activity { detail, code, .. }] = entries {
-            Self::draw_expanded_tool(
-                expanded_tools,
-                document,
-                width,
-                start,
-                code.as_deref(),
-                detail,
-                group,
-            );
-            return;
+        if !expanded_tools.contains(&group) {
+            return false;
         }
 
         for (offset, entry) in entries.iter().enumerate() {
+            let first = document.rows.len();
             if let Entry::Activity { detail, code, .. } = entry {
-                Self::draw_tool_details(
-                    expanded_tools,
-                    document,
-                    width,
-                    start + offset,
-                    code.as_deref(),
-                    detail,
-                );
+                let input = ToolToggle::Input(start + offset);
+                if entries.len() == 1 || expanded_tools.contains(&input) {
+                    let toggle = if entries.len() == 1 { group } else { input };
+                    Self::draw_expanded_tool(
+                        expanded_tools,
+                        document,
+                        inner_width,
+                        start + offset,
+                        code.as_deref(),
+                        detail,
+                        toggle,
+                    );
+                } else {
+                    let code = clean(code.as_deref().unwrap_or("Python input not saved"));
+                    let preview = code.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let label = if preview.is_empty() {
+                        "(empty Python input)"
+                    } else {
+                        &preview
+                    };
+                    tool_label(document, label, input);
+                }
             } else if let Entry::Notice { text } = entry {
-                let indent = " ".repeat(2.min(width.saturating_sub(1)));
-                let text = clean(text).replace('\n', " ");
-                document.ui(&format!("{indent}{text}"), Style::default().dim());
+                document.ui(&clean(text).replace('\n', " "), Style::default().dim());
+            }
+
+            apply_rail(&mut document.rows[first..], width, Rail::Branch, None);
+            if offset + 1 == entries.len() {
+                close_rail(&mut document.rows[first..], width);
             }
         }
-    }
-
-    fn draw_tool_details(
-        expanded_tools: &HashSet<ToolToggle>,
-        document: &mut Timeline,
-        width: usize,
-        index: usize,
-        code: Option<&str>,
-        detail: &str,
-    ) {
-        let input = ToolToggle::Input(index);
-        if !expanded_tools.contains(&input) {
-            let code = clean(code.unwrap_or("Python input not saved"));
-            let indent = 2.min(width.saturating_sub(1));
-            let preview = code.split_whitespace().collect::<Vec<_>>().join(" ");
-            let preview = if preview.is_empty() {
-                "(empty Python input)"
-            } else {
-                &preview
-            };
-            tool_label(document, &format!("{}{preview}", " ".repeat(indent)), input);
-            return;
-        }
-
-        Self::draw_expanded_tool(expanded_tools, document, width, index, code, detail, input);
+        true
     }
 
     fn draw_expanded_tool(
@@ -2048,7 +2084,6 @@ impl View {
     ) {
         let saved = code.is_some();
         let code = clean(code.unwrap_or("Python input not saved"));
-        let indent = 2.min(width.saturating_sub(1));
         let (code, language) = if code.trim().is_empty() {
             ("(empty Python input)", None)
         } else {
@@ -2058,7 +2093,6 @@ impl View {
             document,
             code,
             width,
-            indent,
             Highlighter::new(language, Style::default()),
             code_toggle,
         );
@@ -2074,14 +2108,13 @@ impl View {
                 document,
                 &clean(detail.strip_suffix('\n').unwrap_or(detail)),
                 width,
-                indent,
                 Highlighter::new(None, Style::default().dim()),
                 output,
             );
         } else {
             let lines = detail.lines().count();
             let unit = if lines == 1 { "line" } else { "lines" };
-            let label = format!("{}Show {lines} {unit} of output", " ".repeat(indent));
+            let label = format!("Show {lines} {unit} of output");
             tool_label(document, &label, output);
         }
     }
@@ -2287,31 +2320,62 @@ fn work_summary(entries: &[Entry]) -> String {
     }
 }
 
-fn apply_indent(document: &mut Timeline, first: usize, width: usize) {
-    if width < 3 {
-        return;
-    }
-    let indent = 2;
-    for row in &mut document.rows[first..] {
-        row.spans.insert(0, decoration("  ", Style::default()));
-        if let Some((columns, _)) = &mut row.tool_toggle {
-            *columns = columns.start + indent..columns.end + indent;
-        }
+#[derive(Clone, Copy)]
+enum Rail {
+    Straight,
+    Branch,
+    End,
+    Padding,
+}
+
+impl Rail {
+    fn span(self) -> timeline::Span {
+        let text = match self {
+            Self::Straight => "│",
+            Self::Branch => "├",
+            Self::End => "└",
+            Self::Padding => " ",
+        };
+        decoration(text, Style::default().fg(Color::DarkGray))
     }
 }
 
-fn apply_rail(document: &mut Timeline, first: usize, width: usize, toggle: ToolToggle) {
-    if width < 3 {
+const RAIL_WIDTH: usize = 1;
+
+fn rail_content_width(width: usize) -> usize {
+    if width > RAIL_WIDTH {
+        width - RAIL_WIDTH
+    } else {
+        width.max(1)
+    }
+}
+
+fn apply_rail(rows: &mut [Row], width: usize, first: Rail, toggle: Option<ToolToggle>) {
+    if width <= RAIL_WIDTH {
         return;
     }
-    let rail_width = 2;
-    for row in &mut document.rows[first..] {
-        row.spans
-            .insert(0, decoration("│ ", Style::default().fg(Color::DarkGray)));
+
+    for (index, row) in rows.iter_mut().enumerate() {
+        let rail = if index == 0 { first } else { Rail::Straight };
+        row.spans.insert(0, rail.span());
         if let Some((columns, _)) = &mut row.tool_toggle {
-            *columns = columns.start + rail_width..columns.end + rail_width;
+            *columns = columns.start + RAIL_WIDTH..columns.end + RAIL_WIDTH;
         }
-        row.rail_toggle = Some((0..rail_width, toggle));
+        row.rail_toggle = toggle.map(|toggle| (0..RAIL_WIDTH, toggle));
+    }
+}
+
+fn close_rail(rows: &mut [Row], width: usize) {
+    if width <= RAIL_WIDTH {
+        return;
+    }
+
+    if let Some((first, rest)) = rows.split_first_mut() {
+        first.spans[0] = Rail::End.span();
+        for row in rest {
+            row.spans[0] = Rail::Padding.span();
+            row.rail_toggle = None;
+        }
     }
 }
 
@@ -2471,24 +2535,16 @@ fn tool_text(
     document: &mut Timeline,
     text: &str,
     width: usize,
-    indent: usize,
     mut highlighter: Highlighter,
     toggle: ToolToggle,
 ) {
     let first = document.rows.len();
     for line in text.split('\n') {
-        document.line(
-            highlighter.line(line),
-            width.saturating_sub(indent),
-            0,
-            None,
-        );
+        document.line(highlighter.line(line), width, 0, None);
     }
 
-    let padding = " ".repeat(indent);
     for row in &mut document.rows[first..] {
-        row.spans.insert(0, decoration(&padding, Style::default()));
-        row.tool_toggle = Some((indent..width, toggle));
+        row.tool_toggle = Some((0..width, toggle));
     }
 }
 
