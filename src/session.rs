@@ -36,6 +36,8 @@ pub enum Entry {
         code: Option<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         mcp_calls: BTreeMap<String, usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        python_store: Option<String>,
     },
     Notice {
         text: String,
@@ -700,6 +702,13 @@ impl ModelContext {
             (before.modified == after.modified && before.len == after.len).then_some(after);
         Ok(())
     }
+}
+
+pub fn python_store(history: &[Entry]) -> Option<String> {
+    history.iter().rev().find_map(|entry| match entry {
+        Entry::Activity { python_store, .. } => python_store.clone(),
+        _ => None,
+    })
 }
 
 pub fn is_commentary(history: &[Entry], index: usize) -> bool {

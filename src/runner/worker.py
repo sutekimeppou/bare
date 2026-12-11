@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import copy
 import json
 import shutil
 import socket
@@ -19,6 +20,94 @@ image_lock = Lock()
 mcp_socket = sys.argv[2]
 IMAGE_SOURCE_LIMIT = int(sys.argv[3])
 IMAGE_STAGING_LIMIT = int(sys.argv[4])
+STORE_VALUE_LIMIT = int(sys.argv[5])
+STORE_TOTAL_LIMIT = int(sys.argv[6])
+STORE_HINT = (
+    "Use store() for small state such as IDs, cursors, or summaries. "
+    "Use image(path) for images. Keep large data in variables within a call "
+    "or write it to a file for later calls."
+)
+
+
+def _utf16_length(value):
+    return len(value.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def _store_json(value):
+    encoded = json.dumps(value, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+    # Count Unicode as JSON.stringify does: escape lone surrogates, but not pairs.
+    utf16 = encoded.encode("utf-16-le", errors="surrogatepass")
+    encoded = utf16.decode("utf-16-le", errors="surrogatepass")
+    return encoded.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+store_lock = Lock()
+store_input = artifacts / "store-input.json"
+store_values = json.loads(store_input.read_bytes()) if store_input.exists() else {}
+store_output = artifacts / "store-output.json"
+store_sizes = {
+    key: _utf16_length(key) + _utf16_length(_store_json(value))
+    for key, value in store_values.items()
+}
+store_total = sum(store_sizes.values())
+
+
+def store(key, value):
+    """Save a small JSON value, or delete the key by passing None."""
+    global store_values, store_total
+
+    if not isinstance(key, str):
+        raise TypeError("Store keys must be strings")
+
+    entry_size = 0
+    if value is not None:
+        encoded = _store_json(value)
+        value_size = _utf16_length(encoded)
+        if value_size > STORE_VALUE_LIMIT:
+            raise ValueError(
+                f"store() value has {value_size:,} UTF-16 code units of JSON; "
+                f"the limit is {STORE_VALUE_LIMIT:,}. {STORE_HINT}"
+            )
+
+        entry_size = _utf16_length(key) + value_size
+        value = json.loads(encoded)
+
+    with store_lock:
+        total = store_total - store_sizes.get(key, 0) + entry_size
+        if total > STORE_TOTAL_LIMIT:
+            raise ValueError(
+                f"The store is full: keys and values would exceed {STORE_TOTAL_LIMIT:,} "
+                f"UTF-16 code units. Delete keys with store(key, None). {STORE_HINT}"
+            )
+
+        values = store_values.copy()
+        if value is None:
+            if key not in values:
+                return
+            del values[key]
+        else:
+            values[key] = value
+
+        snapshot = json.dumps(values, separators=(",", ":"))
+        staged = store_output.with_suffix(".tmp")
+        staged.write_text(snapshot, encoding="ascii")
+        staged.replace(store_output)
+
+        store_values = values
+        store_total = total
+        if value is None:
+            del store_sizes[key]
+        else:
+            store_sizes[key] = entry_size
+
+
+def load(key):
+    """Read a saved value, or None if the key has not been saved."""
+    if not isinstance(key, str):
+        raise TypeError("Store keys must be strings")
+
+    with store_lock:
+        return copy.deepcopy(store_values.get(key))
 
 
 def text(value):
@@ -130,7 +219,15 @@ sys.path.insert(0, str(Path.cwd()))
 script = compile(source, "<bare>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
 pending = eval(
     script,
-    {"__name__": "__main__", "bash": bash, "text": text, "image": image, "mcp": Mcp()},
+    {
+        "__name__": "__main__",
+        "bash": bash,
+        "text": text,
+        "image": image,
+        "mcp": Mcp(),
+        "store": store,
+        "load": load,
+    },
 )
 if pending is not None:
     asyncio.run(pending)

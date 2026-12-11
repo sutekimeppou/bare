@@ -125,7 +125,6 @@ async fn main() -> Result<()> {
         session.info.cwd.display()
     );
 
-    let history = session.history()?;
     let settings = session.info.settings(&config);
     let mcp = mcp::Mcp::new(
         root.clone(),
@@ -138,7 +137,7 @@ async fn main() -> Result<()> {
     let info = session.info.clone();
     let openai = Arc::new(openai);
     let refresh_events = event_tx.downgrade();
-    let agent = agent::Agent::new(
+    let (agent, history) = agent::Agent::new(
         openai.clone(),
         root.clone(),
         session,

@@ -97,6 +97,7 @@ pub struct Agent {
     system_prompt: String,
     usage: SessionUsage,
     mcp: Mcp,
+    python_store: Option<String>,
     events: UnboundedSender<Event>,
 }
 
@@ -109,12 +110,14 @@ impl Agent {
         usage: SessionUsage,
         mcp: Mcp,
         events: UnboundedSender<Event>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Vec<Entry>)> {
         let settings = session.info.settings(&config);
         let system_prompt = settings.read_system_prompt(&root)?;
         let context = session.context()?;
+        let history = session.history()?;
+        let python_store = crate::session::python_store(&history);
         let resources = Resources::load(&root, &session.info.cwd);
-        Ok(Self {
+        let agent = Self {
             openai,
             root,
             session,
@@ -125,8 +128,10 @@ impl Agent {
             system_prompt,
             usage,
             mcp,
+            python_store,
             events,
-        })
+        };
+        Ok((agent, history))
     }
 
     pub async fn run(mut self, mut commands: UnboundedReceiver<Command>) {
@@ -274,6 +279,7 @@ impl Agent {
         self.settings = settings;
         self.system_prompt = system_prompt;
         self.usage = usage.clone();
+        self.python_store = crate::session::python_store(&history);
         Ok(Resumed {
             info,
             history,
@@ -288,6 +294,7 @@ impl Agent {
         let rewound = self
             .session
             .rewind(index, &mut self.context, &mut self.usage)?;
+        self.python_store = crate::session::python_store(&rewound.history);
         self.emit(Event::Rewound(rewound));
         self.emit(Event::Usage(self.usage.clone()));
         Ok(())
@@ -378,7 +385,11 @@ impl Agent {
                     detail: result.detail,
                     code,
                     mcp_calls: result.mcp_calls,
+                    python_store: result.python_store.clone(),
                 })?;
+                if let Some(snapshot) = result.python_store {
+                    self.python_store = Some(snapshot);
+                }
             }
 
             let called_tool = !results.is_empty();
@@ -534,6 +545,7 @@ impl Agent {
             &self.root,
             cancel,
             &mut self.mcp,
+            self.python_store.as_deref(),
         )
         .await
         {

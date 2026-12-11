@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use std::{fs, io};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, setsid};
 use serde_json::{Value, json};
@@ -25,6 +25,11 @@ const WORKER: &str = include_str!("worker.py");
 const OUTPUT_LIMIT: usize = 24 * 1024;
 const IMAGE_STAGING_LIMIT: usize = 72 * 1024 * 1024;
 const ENCODED_IMAGE_LIMIT: usize = 16 * 1024 * 1024;
+const STORE_VALUE_LIMIT: usize = 256 * 1024;
+const STORE_TOTAL_LIMIT: usize = 1024 * 1024;
+// The ASCII snapshot may use six bytes per UTF-16 code unit, plus JSON object
+// syntax. Each value starts with an ASCII character, leaving room for its entry's syntax.
+const STORE_SNAPSHOT_LIMIT: usize = STORE_TOTAL_LIMIT * 6 + 2;
 const DEADLINE: Duration = Duration::from_secs(120);
 
 pub struct ToolResult {
@@ -32,6 +37,7 @@ pub struct ToolResult {
     pub detail: String,
     pub images: Vec<String>,
     pub mcp_calls: BTreeMap<String, usize>,
+    pub python_store: Option<String>,
 }
 
 impl ToolResult {
@@ -41,6 +47,7 @@ impl ToolResult {
             detail: detail.into(),
             images: Vec::new(),
             mcp_calls: BTreeMap::new(),
+            python_store: None,
         }
     }
 
@@ -70,6 +77,7 @@ pub async fn run(
     root: &Path,
     cancel: &CancellationToken,
     mcp: &mut Mcp,
+    python_store: Option<&str>,
 ) -> Result<ToolResult> {
     let interpreter = tokio::select! {
         biased;
@@ -80,6 +88,10 @@ pub async fn run(
     };
 
     let artifacts = tempfile::tempdir()?;
+    if let Some(snapshot) = python_store {
+        tokio::fs::write(artifacts.path().join("store-input.json"), snapshot).await?;
+    }
+
     let bridge = mcp.configured().then(Bridge::bind).transpose()?;
     let mut command = Command::new(interpreter);
     command
@@ -88,6 +100,8 @@ pub async fn run(
         .arg(bridge.as_ref().map_or(Path::new(""), Bridge::path))
         .arg(MAX_SOURCE_BYTES.to_string())
         .arg(IMAGE_STAGING_LIMIT.to_string())
+        .arg(STORE_VALUE_LIMIT.to_string())
+        .arg(STORE_TOTAL_LIMIT.to_string())
         .current_dir(cwd)
         .env_remove("OPENAI_API_KEY")
         .env_remove("OPENAI_ACCESS_TOKEN")
@@ -153,6 +167,12 @@ pub async fn run(
         append_line(&mut detail, &format!("Python exited with {status}."));
     }
 
+    let python_store = if interrupted.is_none() && status.success() {
+        read_store(artifacts.path()).await?
+    } else {
+        None
+    };
+
     let commands = tokio::fs::metadata(artifacts.path().join("commands"))
         .await
         .map_or(0, |file| file.len());
@@ -179,7 +199,37 @@ pub async fn run(
         detail,
         images,
         mcp_calls,
+        python_store,
     })
+}
+
+async fn read_store(dir: &Path) -> Result<Option<String>> {
+    let path = dir.join("store-output.json");
+    let metadata = match tokio::fs::symlink_metadata(&path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        metadata.is_file(),
+        "Python store output must be a regular file"
+    );
+
+    let mut snapshot = String::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take(STORE_SNAPSHOT_LIMIT as u64 + 1)
+        .read_to_string(&mut snapshot)
+        .await?;
+    ensure!(
+        snapshot.len() <= STORE_SNAPSHOT_LIMIT,
+        "Python store snapshot exceeded its size limit"
+    );
+
+    // Validate the JSON object without converting or narrowing Python's integers.
+    serde_json::from_str::<BTreeMap<String, serde::de::IgnoredAny>>(&snapshot)
+        .context("Invalid Python store output")?;
+    Ok(Some(snapshot))
 }
 
 async fn collect(mut reader: impl AsyncRead + Unpin) -> String {
