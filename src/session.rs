@@ -66,6 +66,10 @@ pub struct Rewound {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct SessionInfo {
     pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<Uuid>,
+    #[serde(default)]
+    pub fork_offset: u64,
     pub cwd: PathBuf,
     pub model: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -91,14 +95,17 @@ pub struct SavedChat {
 pub struct Session {
     pub info: SessionInfo,
     dir: PathBuf,
-    // The lock prevents a second Bare process from writing to this session.
-    _lock: File,
+    // Rewinds append records too, so the byte offset identifies this tab's immutable prefix.
+    journal_bytes: u64,
+    writer: Option<File>,
 }
 
 impl Session {
     pub fn create(root: &Path, cwd: PathBuf, model: String) -> Result<Self> {
         let info = SessionInfo {
             id: Uuid::new_v4(),
+            forked_from: None,
+            fork_offset: 0,
             cwd,
             model,
             effort_overrides: BTreeMap::new(),
@@ -114,10 +121,18 @@ impl Session {
 
     pub fn open(root: &Path, id: Uuid, model: Option<String>) -> Result<Self> {
         let dir = root.join("sessions").join(id.to_string());
+        let writer =
+            Self::try_writer(&dir)?.context("Chat is busy. Retry after the current turn.")?;
         let info = read_json(&dir.join("session.json"))
             .with_context(|| format!("Could not open session {id}"))?;
-        let mut session = Self::lock(dir, info)?;
+        let mut session = Self {
+            info,
+            dir,
+            writer: Some(writer),
+            journal_bytes: 0,
+        };
         let repaired = session.repair_journal_tail()?;
+        session.journal_bytes = session.journal_len()?;
         session.recover_rewind()?;
         if repaired {
             session.record(&Entry::Notice {
@@ -134,25 +149,66 @@ impl Session {
     }
 
     pub fn update_info(&mut self, info: SessionInfo) -> Result<()> {
-        write_json(&self.dir.join("session.json"), &info)?;
+        if self.begin_write()? {
+            write_json(&self.dir.join("session.json"), &info)?;
+        }
         self.info = info;
         Ok(())
     }
 
     fn lock(dir: PathBuf, info: SessionInfo) -> Result<Self> {
+        let writer = Self::try_writer(&dir)?.context("New session is already in use")?;
+        Ok(Self {
+            info,
+            dir,
+            writer: Some(writer),
+            journal_bytes: 0,
+        })
+    }
+
+    fn try_writer(dir: &Path) -> Result<Option<File>> {
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(dir.join("session.lock"))?;
-        lock.try_lock()
-            .with_context(|| format!("Could not lock session {}; is it already open?", info.id))?;
-        Ok(Self {
-            info,
-            dir,
-            _lock: lock,
-        })
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(lock)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(error) => Err(error).context("Could not lock session"),
+        }
+    }
+
+    fn journal_len(&self) -> Result<u64> {
+        match fs::metadata(self.dir.join("journal.jsonl")) {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    // A newer suffix belongs to another tab. Never load it into this tab's context.
+    pub fn begin_write(&mut self) -> Result<bool> {
+        if self.writer.is_some() {
+            return Ok(true);
+        }
+        let writer = Self::try_writer(&self.dir)?;
+        let len = self.journal_len()?;
+        ensure!(len >= self.journal_bytes, "Session journal was truncated");
+        if len != self.journal_bytes {
+            return Ok(false);
+        }
+        self.writer = Some(writer.context("Chat is busy. Retry shortly.")?);
+        Ok(true)
+    }
+
+    pub fn is_writing(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    pub fn release(&mut self) {
+        self.writer = None;
     }
 
     pub fn list(root: &Path) -> Result<Vec<SessionInfo>> {
@@ -214,8 +270,9 @@ impl Session {
         (modified, dir, info): (SystemTime, PathBuf, SessionInfo),
     ) -> Result<(SystemTime, SavedChat)> {
         let (modified, journal_bytes, preview) = match File::open(dir.join("journal.jsonl")) {
-            Ok(file) => {
+            Ok(mut file) => {
                 let metadata = file.metadata()?;
+                file.seek(SeekFrom::Start(info.fork_offset))?;
                 // A missing preview shouldn't require replaying a long journal.
                 let preview = BufReader::new(file.take(256 * 1024))
                     .lines()
@@ -307,7 +364,11 @@ impl Session {
         Ok(entries)
     }
 
-    pub fn record(&self, entry: &Entry) -> Result<()> {
+    pub fn record(&mut self, entry: &Entry) -> Result<()> {
+        ensure!(
+            self.writer.is_some(),
+            "Cannot append without session ownership"
+        );
         let mut line = serde_json::to_vec(entry)?;
         line.push(b'\n');
         let mut file = OpenOptions::new()
@@ -320,6 +381,7 @@ impl Session {
                 .context("Could not undo a partial journal append")?;
             return Err(error.into());
         }
+        self.journal_bytes = start + line.len() as u64;
         Ok(())
     }
 
@@ -352,7 +414,7 @@ impl Session {
     }
 
     pub fn rewind(
-        &self,
+        &mut self,
         index: usize,
         context: &mut ModelContext,
         usage: &mut SessionUsage,
@@ -430,7 +492,7 @@ impl Session {
         Ok(items)
     }
 
-    fn recover_rewind(&self) -> Result<()> {
+    fn recover_rewind(&mut self) -> Result<()> {
         // Older releases could leave a pending rewind behind.
         let path = self.dir.join("rewind.pending.json");
         if path.try_exists()? {
@@ -447,7 +509,7 @@ impl Session {
     }
 
     fn finish_rewind(
-        &self,
+        &mut self,
         keep: usize,
         items: Vec<Value>,
         context: &mut ModelContext,
@@ -469,21 +531,31 @@ impl Session {
         self.record(&Entry::Rewind { keep })
     }
 
-    pub fn fork(&self, root: &Path, context: &ModelContext) -> Result<(Self, ModelContext)> {
-        let mut session = Self::create(root, self.info.cwd.clone(), self.info.model.clone())?;
-        if !self.info.effort_overrides.is_empty() {
-            let mut info = session.info.clone();
-            info.effort_overrides
-                .clone_from(&self.info.effort_overrides);
-            session.update_info(info)?;
+    pub fn fork(
+        &self,
+        root: &Path,
+        context: &ModelContext,
+        usage: &SessionUsage,
+    ) -> Result<(Self, ModelContext)> {
+        let info = SessionInfo {
+            id: Uuid::new_v4(),
+            forked_from: Some(self.info.id),
+            fork_offset: self.journal_bytes,
+            ..self.info.clone()
+        };
+        let dir = root.join("sessions").join(info.id.to_string());
+        fs::create_dir(&dir)?;
+        let mut session = Self::lock(dir, info)?;
+        if self.journal_bytes > 0 {
+            let source = File::open(self.dir.join("journal.jsonl"))?;
+            let mut dest = File::create(session.dir.join("journal.jsonl"))?;
+            session.journal_bytes = std::io::copy(&mut source.take(self.journal_bytes), &mut dest)?;
+            ensure!(
+                session.journal_bytes == self.journal_bytes,
+                "Incomplete session journal"
+            );
         }
-
-        for name in ["journal.jsonl", "usage.json"] {
-            let path = self.dir.join(name);
-            if path.exists() {
-                fs::copy(path, session.dir.join(name))?;
-            }
-        }
+        session.save_usage(usage)?;
 
         let images = self.dir.join("images");
         if images.exists() {
@@ -502,6 +574,7 @@ impl Session {
             stamp: None,
         };
         context.save()?;
+        write_json(&session.dir.join("session.json"), &session.info)?;
         Ok((session, context))
     }
 }

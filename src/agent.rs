@@ -105,7 +105,7 @@ impl Agent {
     pub fn new(
         openai: Arc<OpenAi>,
         root: PathBuf,
-        session: Session,
+        mut session: Session,
         config: Config,
         usage: SessionUsage,
         mcp: Mcp,
@@ -115,6 +115,7 @@ impl Agent {
         let system_prompt = settings.read_system_prompt(&root)?;
         let context = session.context()?;
         let history = session.history()?;
+        session.release();
         let python_store = crate::session::python_store(&history);
         let resources = Resources::load(&root, &session.info.cwd);
         let agent = Self {
@@ -158,10 +159,12 @@ impl Agent {
                 }
                 Command::SetModel(model) => {
                     self.change_settings(Some(model), None);
+                    self.session.release();
                     continue;
                 }
                 Command::SetEffort(effort) => {
                     self.change_settings(None, Some(effort));
+                    self.session.release();
                     continue;
                 }
                 Command::Resume(id) => {
@@ -179,13 +182,14 @@ impl Agent {
                     let entry = Entry::Notice {
                         text: format!("{error:#}"),
                     };
-                    if self.session.record(&entry).is_err() {
+                    if self.session.is_writing() && self.session.record(&entry).is_err() {
                         self.emit(Event::Status(Some("Could not save the session")));
                     }
                     self.emit(Event::Entry(entry));
                     Outcome::Failed
                 }
             };
+            self.session.release();
             self.emit(Event::Finished(outcome));
         }
         self.mcp.close().await;
@@ -228,7 +232,7 @@ impl Agent {
         let _ = self.events.send(event);
     }
 
-    fn record(&self, entry: Entry) -> Result<()> {
+    fn record(&mut self, entry: Entry) -> Result<()> {
         self.session
             .record(&entry)
             .context("Could not save the session event")?;
@@ -244,8 +248,21 @@ impl Agent {
     }
 
     fn fork(&mut self) -> Result<()> {
-        self.reload()?;
-        let (session, context) = self.session.fork(&self.root, &self.context)?;
+        if self.session.begin_write()? {
+            self.reload()?;
+        }
+        self.fork_snapshot()
+    }
+
+    fn prepare_write(&mut self) -> Result<()> {
+        if !self.session.begin_write()? {
+            self.fork_snapshot()?;
+        }
+        self.reload()
+    }
+
+    fn fork_snapshot(&mut self) -> Result<()> {
+        let (session, context) = self.session.fork(&self.root, &self.context, &self.usage)?;
         self.session = session;
         self.context = context;
         self.emit(Event::Forked(self.session.info.id));
@@ -255,7 +272,7 @@ impl Agent {
     }
 
     async fn resume(&mut self, id: Uuid) -> Result<Resumed> {
-        let session = Session::open(&self.root, id, None)?;
+        let mut session = Session::open(&self.root, id, None)?;
         let info = session.info.clone();
         ensure!(
             info.cwd.is_dir(),
@@ -266,6 +283,7 @@ impl Agent {
         let history = session.history()?;
         let usage = session.usage()?;
         let context = session.context()?;
+        session.release();
         let settings = info.settings(&self.config);
         let system_prompt = settings.read_system_prompt(&self.root)?;
         let resources = Resources::load(&self.root, &info.cwd);
@@ -290,7 +308,7 @@ impl Agent {
     }
 
     fn rewind(&mut self, index: usize) -> Result<()> {
-        self.reload()?;
+        self.prepare_write()?;
         let rewound = self
             .session
             .rewind(index, &mut self.context, &mut self.usage)?;
@@ -301,10 +319,10 @@ impl Agent {
     }
 
     fn append_prompt(&mut self, prompt: Prompt) -> Result<()> {
-        self.reload()?;
         let expanded = self.resources.expand_skill(&prompt.text)?;
         let prompt_id = Some(Uuid::new_v4());
         let message = prompt.message(expanded.as_deref().unwrap_or(&prompt.text), prompt_id)?;
+        self.prepare_write()?;
         let images = prompt
             .images
             .iter()
