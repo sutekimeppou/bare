@@ -2045,7 +2045,11 @@ impl View {
         top_level: bool,
     ) -> bool {
         let group = ToolToggle::Group(start);
-        let expanded = expanded_tools.contains(&group);
+        let details = entries.iter().enumerate().filter(|(_, entry)| {
+            !matches!(entry, Entry::Notice { text } if matches!(transcript_edit(text), Some(TranscriptEdit::Applied)))
+        });
+        let detail_count = details.clone().count();
+        let expanded = detail_count > 0 && expanded_tools.contains(&group);
         let first = document.rows.len();
         let summary_width = if top_level || expanded {
             rail_content_width(width)
@@ -2063,17 +2067,23 @@ impl View {
             let rail = if expanded { Rail::Start } else { Rail::Padding };
             apply_rail(&mut document.rows[first..], width, rail, Some(group));
         }
+        if detail_count == 0 {
+            for row in &mut document.rows[first..] {
+                row.tool_toggle = None;
+                row.rail_toggle = None;
+            }
+        }
         if !expanded {
             return false;
         }
 
         let inner_width = rail_content_width(summary_width);
-        for (offset, entry) in entries.iter().enumerate() {
+        for (index, (offset, entry)) in details.enumerate() {
             let first = document.rows.len();
             if let Entry::Activity { detail, code, .. } = entry {
                 let input = ToolToggle::Input(start + offset);
-                if entries.len() == 1 || expanded_tools.contains(&input) {
-                    let toggle = if entries.len() == 1 { group } else { input };
+                if detail_count == 1 || expanded_tools.contains(&input) {
+                    let toggle = if detail_count == 1 { group } else { input };
                     Self::draw_expanded_tool(
                         expanded_tools,
                         document,
@@ -2099,7 +2109,7 @@ impl View {
 
             apply_rail(&mut document.rows[first..], summary_width, Rail::Dash, None);
             apply_rail(&mut document.rows[first..], width, Rail::Branch, None);
-            if offset + 1 == entries.len() {
+            if index + 1 == detail_count {
                 close_rail(&mut document.rows[first..], width);
             }
         }
