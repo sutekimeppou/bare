@@ -35,6 +35,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_width::UnicodeWidthStr as _;
 use uuid::Uuid;
 
 use self::composer::Composer;
@@ -1892,9 +1894,9 @@ impl View {
         messages: usize,
         open: bool,
     ) {
+        let inner_width = width.saturating_sub(if width >= 3 { 2 } else { 0 }).max(1);
         if messages == 0 {
             let first = document.rows.len();
-            let inner_width = width.saturating_sub(if width >= 3 { 2 } else { 0 }).max(1);
             Self::draw_tool_stretch(
                 expanded_tools,
                 document,
@@ -1909,14 +1911,19 @@ impl View {
         let work_toggle = ToolToggle::Work(start);
         if !open {
             let first = document.rows.len();
-            tool_label(document, &work_summary(&history[start..end]), work_toggle);
+            let entries = &history[start..end];
+            summary_label(
+                document,
+                &work_summary(entries),
+                entries,
+                inner_width,
+                work_toggle,
+            );
             apply_indent(document, first, width);
             return;
         }
 
         let first = document.rows.len();
-        let rail_width = if width >= 3 { 2 } else { 0 };
-        let inner_width = width.saturating_sub(rail_width).max(1);
         let mut index = start;
         let mut has_segment = false;
         while index < end {
@@ -1969,7 +1976,7 @@ impl View {
         entries: &[Entry],
     ) {
         let group = ToolToggle::Group(start);
-        tool_label(document, &activity_summary(entries), group);
+        summary_label(document, &activity_summary(entries), entries, width, group);
         if !expanded_tools.contains(&group) {
             return;
         }
@@ -2394,6 +2401,64 @@ fn activity_summary(entries: &[Entry]) -> String {
     }
 
     parts.join(", ")
+}
+
+fn summary_label(
+    document: &mut Timeline,
+    label: &str,
+    entries: &[Entry],
+    width: usize,
+    toggle: ToolToggle,
+) {
+    let elapsed_ms = entries.iter().fold(0u64, |total, entry| match entry {
+        Entry::Assistant { work_ms, .. } | Entry::Activity { work_ms, .. } => {
+            total.saturating_add(*work_ms)
+        }
+        _ => total,
+    });
+    let seconds = elapsed_ms / 1000;
+    let duration = [
+        (seconds / 3600, 'h'),
+        (seconds / 60 % 60, 'm'),
+        (seconds % 60, 's'),
+    ]
+    .into_iter()
+    .filter(|&(value, _)| value != 0)
+    .map(|(value, unit)| format!("{value}{unit}"))
+    .collect::<Vec<_>>()
+    .join(" ");
+
+    let reserved = duration.len() + 2;
+    if duration.is_empty() || width < reserved + 2 {
+        tool_label(document, label, toggle);
+        return;
+    }
+
+    let available = width - reserved;
+    let label = if label.width() > available {
+        let mut columns = 0;
+        let mut end = 0;
+        for (offset, grapheme) in label.grapheme_indices(true) {
+            columns += grapheme.width();
+            if columns >= available {
+                break;
+            }
+            end = offset + grapheme.len();
+        }
+        Cow::Owned(format!("{}…", label[..end].trim_end()))
+    } else {
+        Cow::Borrowed(label)
+    };
+
+    let padding = " ".repeat(width - label.width() - duration.len());
+    let dim = Style::default().dim();
+    let mut row = Row::new(vec![
+        decoration(&label, dim),
+        decoration(&padding, Style::default()),
+        decoration(&duration, dim),
+    ]);
+    row.tool_toggle = Some((0..row.spans[0].width, toggle));
+    document.rows.push(row);
 }
 
 fn tool_label(document: &mut Timeline, label: &str, toggle: ToolToggle) {

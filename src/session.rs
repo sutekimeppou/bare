@@ -28,10 +28,14 @@ pub enum Entry {
         text: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         commentary: bool,
+        #[serde(default)]
+        work_ms: u64,
     },
     Activity {
         summary: String,
         detail: String,
+        #[serde(default)]
+        work_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

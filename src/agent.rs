@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -327,6 +327,7 @@ impl Agent {
         deferred: &mut Option<Command>,
     ) -> Result<Outcome> {
         self.append_prompt(prompt)?;
+        let mut work_since = Instant::now();
 
         loop {
             self.reload()?;
@@ -367,7 +368,17 @@ impl Agent {
 
             let has_calls = items.iter().any(|item| item["type"] == "function_call");
             for (text, commentary) in assistant_messages(&items, has_calls) {
-                self.record(Entry::Assistant { text, commentary })?;
+                // Only time work shown in the summary, not the final reply.
+                let work_ms = if commentary {
+                    take_work_time(&mut work_since)
+                } else {
+                    0
+                };
+                self.record(Entry::Assistant {
+                    text,
+                    commentary,
+                    work_ms,
+                })?;
             }
             self.emit(Event::ClearDraft);
 
@@ -383,6 +394,7 @@ impl Agent {
                 self.record(Entry::Activity {
                     summary: result.summary,
                     detail: result.detail,
+                    work_ms: take_work_time(&mut work_since),
                     code,
                     mcp_calls: result.mcp_calls,
                     python_store: result.python_store.clone(),
@@ -409,6 +421,7 @@ impl Agent {
             let next = steering.lock().unwrap().pop_front();
             if let Some(prompt) = next {
                 self.append_prompt(prompt)?;
+                work_since = Instant::now();
             }
         }
     }
@@ -554,6 +567,12 @@ impl Agent {
         };
         (Some(args.code), result)
     }
+}
+
+fn take_work_time(since: &mut Instant) -> u64 {
+    let now = Instant::now();
+    now.duration_since(std::mem::replace(since, now))
+        .as_millis() as u64
 }
 
 fn assistant_messages(items: &[Value], has_calls: bool) -> Vec<(String, bool)> {
