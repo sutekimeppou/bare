@@ -21,6 +21,7 @@ impl View {
                 steering: self.steering.clone(),
             })
             .context("The agent stopped")?;
+        self.prompt_draw_pending = true;
         self.cancel = Some(cancel);
         self.status = Status::Working(Some("Waiting"));
         self.top = None;
@@ -31,6 +32,7 @@ impl View {
     pub(super) fn stop(&mut self) {
         if let Some(cancel) = &self.cancel {
             cancel.cancel();
+            self.prompt_draw_pending = true;
             self.status = Status::Working(Some("Stopping"));
         }
     }
@@ -53,6 +55,7 @@ impl View {
             self.draft_phase = None;
         }
         if matches!(entry, Entry::User { .. }) {
+            self.prompt_draw_pending = false;
             self.work_started = Some(Instant::now());
             self.work_seconds = 0;
             self.persisted = true;
@@ -112,6 +115,7 @@ impl View {
     }
 
     fn finish_turn(&mut self, outcome: Outcome, output: &mut impl io::Write) -> Result<()> {
+        self.prompt_draw_pending = false;
         if self.work_started.take().is_some() {
             self.relayout_trailing_work();
         }

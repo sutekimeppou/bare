@@ -1,4 +1,9 @@
 use super::*;
+use ratatui::widgets::Widget as _;
+
+// Show progress if a local send, stop, or rewind takes perceptible time.
+const PROMPT_DRAW_GRACE: Duration = Duration::from_millis(150);
+
 impl View {
     #[must_use]
     pub fn new(
@@ -36,6 +41,7 @@ impl View {
             draft: String::new(),
             draft_phase: None,
             composer: Composer::default(),
+            prompt_draw_pending: false,
             recalled: None,
             image_request: None,
             unsent: None,
@@ -100,11 +106,8 @@ impl View {
                 return Ok(true);
             }
         };
-        let immediate = match &event {
-            Event::Key(key) => key.kind != KeyEventKind::Release,
-            Event::Paste(_) | Event::Resize(_, _) => true,
-            _ => false,
-        };
+        let immediate = matches!(event, Event::Paste(_) | Event::Resize(_, _))
+            || matches!(&event, Event::Key(key) if key.kind != KeyEventKind::Release);
         let wheel = matches!(&event, Event::Mouse(mouse) if matches!(
             mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
         )) && !self.selecting
@@ -153,6 +156,11 @@ impl View {
             }
             _ => {}
         }
+        // Keep the previous frame until the agent completes the prompt move,
+        // but never hold back new typing, cancellation, or a resize.
+        if immediate {
+            self.prompt_draw_pending = false;
+        }
         let previous_top = self.top;
         if !self.on_input(event, row_at_pointer, smooth_scroll)? {
             return Ok(false);
@@ -167,7 +175,7 @@ impl View {
                 scroll_animation.reset();
             }
         }
-        if immediate {
+        if immediate && !self.prompt_draw_pending {
             terminal.draw(|frame, links, output| self.draw(frame, links, smooth_scroll, output))?;
             *dirty = false;
         } else if !dragging && !wheel
@@ -211,6 +219,7 @@ impl View {
                 reported = Some(self.status.clone());
             }
             let selection_step = self.selection_scroll_step();
+            let prompt_pending = self.prompt_draw_pending;
             tokio::select! {
                 _ = hangup.recv() => return Ok(Exit::Disconnected),
                 _ = terminal_check.tick() => {
@@ -261,9 +270,19 @@ impl View {
                     self.scroll_frame(terminal, smooth_scroll)?;
                 }
                 _ = redraw.tick(), if dirty => {
-                    terminal.draw(|frame, links, output| self.draw(frame, links, smooth_scroll, output))?;
+                    if self.prompt_draw_pending {
+                        // A slow operation can report progress without moving the input or cursor.
+                        terminal.redraw_footer(|buffer, area| draw_footer(buffer, area, self))?;
+                    } else {
+                        terminal.draw(|frame, links, output| self.draw(frame, links, smooth_scroll, output))?;
+                    }
                     dirty = false;
                 }
+            }
+            if self.prompt_draw_pending && !prompt_pending {
+                redraw.reset_after(PROMPT_DRAW_GRACE);
+            } else if prompt_pending && !self.prompt_draw_pending {
+                redraw.reset_immediately();
             }
         }
     }
@@ -420,13 +439,7 @@ impl View {
 
         self.draw_chat(frame.buffer_mut(), links, chat, self.scroll);
         let cursor = self.composer.draw(frame, input, self.overlay.is_none());
-        draw_footer(
-            frame,
-            footer,
-            self.status_line(),
-            &self.status,
-            self.tasks.len(),
-        );
+        draw_footer(frame.buffer_mut(), footer, self);
         if let Some(overlay) = self.overlay {
             self.draw_overlay(frame, links, chat, overlay);
         }
@@ -651,14 +664,10 @@ fn tokens(count: u64) -> String {
     }
 }
 
-fn draw_footer(
-    frame: &mut Frame,
-    footer: Rect,
-    details_text: String,
-    status: &Status,
-    tasks: usize,
-) {
-    let activity = match status {
+fn draw_footer(buffer: &mut Buffer, footer: Rect, view: &View) {
+    let details_text = view.status_line();
+    let tasks = view.tasks.len();
+    let activity = match &view.status {
         Status::Working(Some(label)) => *label,
         _ => "",
     };
@@ -678,8 +687,8 @@ fn draw_footer(
     ])
     .spacing(u16::from(activity.width() > 0))
     .areas(footer);
-    frame.render_widget(Line::from(details_text).dim(), details);
-    frame.render_widget(activity, label);
+    Line::from(details_text).dim().render(details, buffer);
+    activity.render(label, buffer);
 }
 // Matches arrive newest first. Insert each ancestor on first encounter so
 // activity in a fork moves its entire group up, without changing search results.

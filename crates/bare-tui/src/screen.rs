@@ -61,7 +61,8 @@ impl Screen {
             self.frame_links.fill(None);
             let cursor = render(&mut frame, &mut self.frame_links, &mut commands)?;
             let mut next = mem::take(self.terminal.current_buffer_mut());
-            if self.displayed.area != next.area {
+            let resized = self.displayed.area != next.area;
+            if resized {
                 self.displayed.resize(next.area);
                 self.displayed.reset();
                 self.displayed_links.clear();
@@ -71,25 +72,37 @@ impl Screen {
             let backend = self.terminal.backend_mut();
             backend.write_all(&commands)?;
             mark_link_changes(&mut next, &self.displayed_links, &self.frame_links);
-            draw_cells(
-                backend,
-                next.area,
-                &self.frame_links,
-                self.displayed.diff_iter(&next),
-            )?;
+            let mut changes = self.displayed.diff_iter(&next).peekable();
+            let painted = changes.peek().is_some();
+            draw_cells(backend, next.area, &self.frame_links, changes)?;
             reset_diff_options(&mut next);
             mem::swap(&mut self.displayed, &mut next);
             mem::swap(&mut self.displayed_links, &mut self.frame_links);
             *self.terminal.current_buffer_mut() = next;
-            self.cursor = cursor;
-            if let Some(cursor) = cursor {
-                queue!(self.backend(), Show, MoveTo(cursor.x, cursor.y))
-            } else {
-                queue!(self.backend(), Hide)
+            if let Some(position) = cursor {
+                if painted || resized || !commands.is_empty() || cursor != self.cursor {
+                    queue!(self.backend(), MoveTo(position.x, position.y))?;
+                }
+                if self.cursor.is_none() {
+                    queue!(self.backend(), Show)?;
+                }
+            } else if self.cursor.is_some() || resized {
+                queue!(self.backend(), Hide)?;
             }
+            self.cursor = cursor;
+            Ok(())
         })();
         let finished = execute!(self.backend(), EndSynchronizedUpdate);
         drawn.and(finished)
+    }
+
+    pub fn redraw_footer(&mut self, render: impl FnOnce(&mut Buffer, Rect)) -> io::Result<()> {
+        let area = self.displayed.area;
+        if area.is_empty() {
+            return Ok(());
+        }
+        let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+        self.redraw_rows(footer, |buffer, _| render(buffer, footer))
     }
 
     pub fn redraw_rows(

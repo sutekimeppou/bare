@@ -355,6 +355,7 @@ impl View {
                         .send(Command::Rewind(index))
                         .context("The agent stopped")?;
                     self.close_picker();
+                    self.prompt_draw_pending = true;
                     self.status = Status::Working(Some("Rewinding"));
                 }
             }

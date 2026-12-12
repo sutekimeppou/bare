@@ -240,6 +240,7 @@ pub struct View {
     draft: String,
     draft_phase: Option<MessagePhase>,
     composer: Composer,
+    prompt_draw_pending: bool,
     recalled: Option<usize>,
     image_request: Option<Uuid>,
     persisted: bool,
