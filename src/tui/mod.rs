@@ -2078,8 +2078,7 @@ impl View {
             let first = document.rows.len();
             if let Entry::Activity { detail, code, .. } = entry {
                 let input = ToolToggle::Input(start + offset);
-                if detail_count == 1 || expanded_tools.contains(&input) {
-                    let toggle = if detail_count == 1 { group } else { input };
+                if expanded_tools.contains(&input) {
                     Self::draw_expanded_tool(
                         expanded_tools,
                         document,
@@ -2087,11 +2086,13 @@ impl View {
                         start + offset,
                         code.as_deref(),
                         detail,
-                        toggle,
                     );
                 } else {
                     let code = clean(code.as_deref().unwrap_or("Python input not saved"));
-                    let preview = code.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let preview = preview_body(&code)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     let label = if preview.is_empty() {
                         "(empty Python input)"
                     } else {
@@ -2119,7 +2120,6 @@ impl View {
         index: usize,
         code: Option<&str>,
         detail: &str,
-        code_toggle: ToolToggle,
     ) {
         let saved = code.is_some();
         let code = clean(code.unwrap_or("Python input not saved"));
@@ -2133,7 +2133,7 @@ impl View {
             code,
             width,
             Highlighter::new(language, Style::default()),
-            code_toggle,
+            ToolToggle::Input(index),
         );
 
         if detail.is_empty() {
@@ -2661,6 +2661,27 @@ fn summary_label(
     ]);
     row.tool_toggle = Some((0..row.spans[0].width, toggle));
     document.rows.push(row);
+}
+
+fn preview_body(code: &str) -> &str {
+    let mut body = code.trim_start();
+    while matches!(body.split_whitespace().next(), Some("import" | "from")) {
+        let mut grouped = false;
+        for line in body.split_inclusive('\n') {
+            let statement = line.split('#').next().unwrap_or_default().trim_end();
+            if let Some((import, _)) = statement.split_once(';') {
+                body = &body[import.len() + 1..];
+                break;
+            }
+            body = &body[line.len()..];
+            grouped = (grouped || statement.contains('(')) && !statement.contains(')');
+            if !grouped && !statement.ends_with('\\') {
+                break;
+            }
+        }
+        body = body.trim_start();
+    }
+    if body.is_empty() { code } else { body }
 }
 
 fn tool_label(document: &mut Timeline, label: &str, toggle: ToolToggle) {
