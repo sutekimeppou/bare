@@ -63,7 +63,7 @@ enum Exit {
     Disconnected,
 }
 
-pub async fn run(mut view: View, events: UnboundedReceiver<agent::Event>) -> Result<()> {
+pub async fn run(mut view: View, events: UnboundedReceiver<agent::Event>) -> Result<Option<Uuid>> {
     let program_resume = ProgramResume::detect();
     let mut terminal = Screen::init()?;
     let mut smooth_scroll = SmoothScroll::default();
@@ -103,7 +103,7 @@ pub async fn run(mut view: View, events: UnboundedReceiver<agent::Event>) -> Res
 
     view.stop();
     if terminal_disconnected().unwrap_or(false) {
-        return Ok(());
+        return Ok(None);
     }
 
     if matches!(result, Ok(Exit::Quit))
@@ -127,13 +127,13 @@ pub async fn run(mut view: View, events: UnboundedReceiver<agent::Event>) -> Res
     );
     let restore = ratatui::try_restore();
     let clear = Status::Clear.write_to(&mut stdout());
-    result?;
+    let exit = result?;
     remove_region?;
     restore_mouse_mode?;
     disable?;
     restore?;
     clear?;
-    Ok(())
+    Ok(matches!(exit, Exit::Quit).then_some(view.info.id))
 }
 
 fn terminal_disconnected() -> Result<bool> {

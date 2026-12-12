@@ -63,6 +63,7 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    let custom_home = args.home.is_some();
     let root = bare_home(args.home)?;
 
     if matches!(args.command, Some(Command::Sessions)) {
@@ -155,7 +156,7 @@ async fn main() -> Result<()> {
     let result = tui::run(
         tui::View::new(
             info,
-            root,
+            root.clone(),
             history,
             settings.reasoning_effort,
             usage,
@@ -169,7 +170,15 @@ async fn main() -> Result<()> {
         refresh.abort();
     }
     worker.await.context("The agent stopped unexpectedly")?;
-    result
+    if let Some(id) = result? {
+        let mut command = format!("bare --resume {id}");
+        if custom_home {
+            command.push_str(" --home ");
+            command.push_str(&shlex::try_quote(&root.to_string_lossy())?);
+        }
+        println!("Resume this session:\n{command}");
+    }
+    Ok(())
 }
 
 fn bare_home(home: Option<PathBuf>) -> Result<PathBuf> {
