@@ -159,6 +159,7 @@ struct Drag {
     end: Range<usize>,
     position: (usize, usize),
     moved: bool,
+    edge: Option<(isize, usize)>,
 }
 
 impl Drag {
@@ -335,6 +336,8 @@ impl View {
         terminal_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut redraw = tokio::time::interval(Duration::from_millis(33));
         redraw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut selection_scroll = tokio::time::interval(Duration::from_millis(50));
+        selection_scroll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut scroll_animation = tokio::time::interval(FRAME_INTERVAL);
         scroll_animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dirty = true;
@@ -349,6 +352,7 @@ impl View {
                 self.status.write_to(terminal.backend())?;
                 reported = Some(self.status.clone());
             }
+            let selection_step = self.selection_scroll_step();
             tokio::select! {
                 _ = hangup.recv() => return Ok(Exit::Disconnected),
                 _ = terminal_check.tick() => {
@@ -450,11 +454,7 @@ impl View {
                     if immediate {
                         terminal.draw(|frame, links, output| self.draw(frame, links, smooth_scroll, output))?;
                         dirty = false;
-                    } else if dragging {
-                        // The highlight is already on screen. Only drag-to-scroll
-                        // needs a full redraw, on the normal cadence.
-                        dirty |= previous_top != self.top;
-                    } else if !wheel || (previous_top != self.top
+                    } else if !dragging && !wheel || (previous_top != self.top
                         && (!smooth_scroll.is_animating() || previous_top.is_some() != self.top.is_some()))
                     {
                         dirty = true;
@@ -485,6 +485,13 @@ impl View {
                         self.flash = None;
                     }
                     dirty = true;
+                }
+                _ = selection_scroll.tick(), if selection_step.is_some() => {
+                    let (top, row, column) = selection_step.unwrap();
+                    self.set_scroll_target(top);
+                    self.extend_selection(row, column);
+                    terminal.draw(|frame, links, output| self.draw(frame, links, smooth_scroll, output))?;
+                    dirty = false;
                 }
                 _ = scroll_animation.tick(), if smooth_scroll.is_animating() => {
                     self.scroll_frame(terminal, smooth_scroll)?;
@@ -565,6 +572,10 @@ impl View {
                 if self.overlay.is_none() && !self.switching_chat && self.recall_load.is_none() =>
             {
                 self.paste_text(&text);
+                true
+            }
+            Event::FocusLost => {
+                self.selecting = false;
                 true
             }
             Event::Mouse(event) if self.overlay.is_none() && !self.switching_chat => {
@@ -1279,6 +1290,30 @@ impl View {
         self.set_scroll_target(self.scroll_target().saturating_add_signed(amount));
     }
 
+    fn selection_scroll_step(&self) -> Option<(usize, usize, usize)> {
+        if !self.selecting || self.overlay.is_some() || self.switching_chat || self.chat.height == 0
+        {
+            return None;
+        }
+        let (direction, column) = self.drag.as_ref()?.edge?;
+        let top = self.scroll_target().checked_add_signed(direction)?;
+        let row = if direction < 0 {
+            top
+        } else {
+            top + usize::from(self.chat.height - 1)
+        };
+        (top <= self.max_scroll).then_some((top, row, column))
+    }
+
+    fn extend_selection(&mut self, row: usize, column: usize) {
+        if let Some(drag) = &mut self.drag {
+            drag.moved |= drag.position != (row, column);
+            if let Some(offset) = self.timeline.offset(row, column) {
+                drag.end = offset;
+            }
+        }
+    }
+
     fn mouse(
         &mut self,
         mouse: MouseEvent,
@@ -1309,6 +1344,7 @@ impl View {
                         end: offset,
                         position: (row, column),
                         moved: false,
+                        edge: None,
                     });
                     self.selecting = true;
                 }
@@ -1318,19 +1354,18 @@ impl View {
                 if !self.selecting {
                     return;
                 }
-                if mouse.row >= self.chat.bottom() {
-                    self.move_scroll(1);
-                    row = self.scroll_target() + usize::from(self.chat.height.saturating_sub(1));
-                } else if mouse.row < self.chat.top() {
-                    self.move_scroll(-1);
-                    row = self.scroll_target();
-                }
                 if let Some(drag) = &mut self.drag {
-                    drag.moved |= drag.position != (row, column);
-                    if let Some(offset) = self.timeline.offset(row, column) {
-                        drag.end = offset;
-                    }
+                    drag.edge = if mouse.row <= self.chat.top() {
+                        row = self.scroll;
+                        Some((-1, column))
+                    } else if mouse.row >= self.chat.bottom().saturating_sub(1) {
+                        row = self.scroll + usize::from(self.chat.height.saturating_sub(1));
+                        Some((1, column))
+                    } else {
+                        None
+                    };
                 }
+                self.extend_selection(row, column);
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 let selecting = std::mem::take(&mut self.selecting);
