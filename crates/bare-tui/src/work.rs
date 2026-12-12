@@ -433,11 +433,15 @@ fn activity_counts(entries: &[Entry]) -> (Vec<(Item<'_>, u64)>, bool) {
             }
         }
 
+        let shell_count = match summary.as_str() {
+            "Python failed" => Some(0),
+            _ => *shell_count,
+        };
         match shell_count {
             Some(0) if actions.is_empty() && mcp_calls.is_empty() => {
                 add(Item::Ran("Python call"), 1);
             }
-            Some(count) if actions.is_empty() => add(Item::Ran("shell command"), *count),
+            Some(count) if actions.is_empty() => add(Item::Ran("shell command"), count),
             None => add(Item::Other(summary), 1),
             _ => {}
         }
