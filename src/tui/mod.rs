@@ -2104,7 +2104,7 @@ impl View {
         let detail_count = details.clone().count();
         let expanded = detail_count > 0 && expanded_tools.contains(&group);
         let first = document.rows.len();
-        let summary_width = if top_level || expanded {
+        let summary_width = if top_level {
             rail_content_width(width)
         } else {
             width
@@ -2116,7 +2116,7 @@ impl View {
             summary_width,
             group,
         );
-        if top_level || expanded {
+        if top_level {
             let rail = if expanded { Rail::Start } else { Rail::Padding };
             apply_rail(&mut document.rows[first..], width, rail, Some(group));
         }
@@ -2130,7 +2130,7 @@ impl View {
             return false;
         }
 
-        let inner_width = rail_content_width(summary_width);
+        let inner_width = branch_content_width(width);
         for (index, (offset, entry)) in details.enumerate() {
             let first = document.rows.len();
             if let Entry::Activity { detail, code, .. } = entry {
@@ -2161,7 +2161,12 @@ impl View {
                 document.ui(&clean(text).replace('\n', " "), Style::default().dim());
             }
 
-            apply_rail(&mut document.rows[first..], summary_width, Rail::Dash, None);
+            apply_rail(
+                &mut document.rows[first..],
+                rail_content_width(width),
+                Rail::Dash,
+                None,
+            );
             apply_rail(&mut document.rows[first..], width, Rail::Branch, None);
             if index + 1 == detail_count {
                 close_rail(&mut document.rows[first..], width);
