@@ -4,6 +4,7 @@
 )]
 mod bridge;
 mod oauth;
+mod skills;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -98,6 +99,7 @@ fn lifecycle() -> ClientLifecycleMode {
 struct Client {
     peer: Peer<RoleClient>,
     limit: Duration,
+    skills: skills::Cache,
 }
 
 impl Client {
@@ -126,7 +128,11 @@ impl Connection {
         }
         peer.set_response_cache_config(config).await;
         Self {
-            client: Arc::new(Client { peer, limit }),
+            client: Arc::new(Client {
+                peer,
+                limit,
+                skills: skills::Cache::default(),
+            }),
             service,
             _process: process,
         }
@@ -296,7 +302,7 @@ impl Mcp {
         json!(servers)
     }
 
-    pub fn append_server_instructions(&self, prompt: &mut String) {
+    fn append_server_instructions(&self, prompt: &mut String) {
         use std::fmt::Write as _;
         let mut servers = self.enabled_servers().peekable();
         if servers.peek().is_none() {

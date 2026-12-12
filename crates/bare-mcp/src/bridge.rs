@@ -26,6 +26,17 @@ enum Request {
         server: String,
         query: Option<String>,
     },
+    Skills {
+        server: String,
+    },
+    Skill {
+        server: String,
+        skill: String,
+    },
+    Read {
+        server: String,
+        uri: String,
+    },
     Describe {
         server: String,
         tool: String,
@@ -136,6 +147,30 @@ async fn dispatch(
                 })
                 .collect();
             Ok(json!(summaries))
+        }
+        Request::Skills { server } => {
+            let client = mcp.lock().await.client(&server).await?;
+            let entries = client.list_skills().await?;
+            let summaries = entries
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "server": server,
+                        "uri": entry.uri,
+                        "name": entry.name(),
+                        "description": entry.frontmatter.description,
+                    })
+                })
+                .collect();
+            Ok(Value::Array(summaries))
+        }
+        Request::Skill { server, skill } => {
+            let client = mcp.lock().await.client(&server).await?;
+            client.load_skill(&server, &skill).await
+        }
+        Request::Read { server, uri } => {
+            let client = mcp.lock().await.client(&server).await?;
+            client.read_skill_file(&server, &uri).await
         }
         Request::Describe { server, tool } => {
             let tools = mcp.lock().await.tools(&server).await?;

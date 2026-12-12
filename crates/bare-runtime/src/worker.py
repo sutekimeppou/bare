@@ -290,6 +290,15 @@ class Mcp:
     def tools(self, server, query=None):
         return self._request("tools", server=server, query=query)
 
+    def skills(self, server):
+        return self._request("skills", server=server)
+
+    def skill(self, server, skill):
+        return self._request("skill", server=server, skill=skill)
+
+    def read(self, server, uri):
+        return self._request("read", server=server, uri=uri)
+
     def describe(self, server, tool):
         return self._request("describe", server=server, tool=tool)
 

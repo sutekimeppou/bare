@@ -122,10 +122,6 @@ impl Agent {
             view.info.cwd.clone(),
             std::mem::take(&mut config.mcp_servers),
         )?;
-        let mut mcp_prompt = String::new();
-        if mcp.configured() {
-            mcp.append_server_instructions(&mut mcp_prompt);
-        }
         Ok((
             Self {
                 openai,
@@ -133,7 +129,7 @@ impl Agent {
                 config,
                 chat,
                 mcp,
-                mcp_prompt,
+                mcp_prompt: String::new(),
                 events,
             },
             view,
@@ -536,6 +532,15 @@ impl Agent {
         }
     }
 
+    async fn prepare_mcp(&mut self, cancel: &CancellationToken) {
+        if let Some((prompt, failed)) = cancel.run_until_cancelled(self.mcp.instructions()).await {
+            self.mcp_prompt = prompt;
+            if !failed.is_empty() {
+                self.metric(&json!({"type": "mcp_skill_discovery_failed", "servers": failed}));
+            }
+        }
+    }
+
     async fn turn(
         &mut self,
         prompt: Prompt,
@@ -545,6 +550,7 @@ impl Agent {
         deferred: &mut Option<Command>,
     ) -> Result<Outcome> {
         let mut prompt_id = self.append_prompt(prompt)?;
+        self.prepare_mcp(cancel).await;
         let mut work_since = Instant::now();
 
         loop {
