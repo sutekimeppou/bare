@@ -50,7 +50,6 @@ pub enum Event {
     Mcp(std::collections::BTreeMap<String, mcp::Monitor>),
     McpAuth(Option<String>, String),
     McpAuthUrl(String),
-    Skills(Vec<Skill>),
     Models(Vec<Model>),
     MessageStarted(Option<MessagePhase>),
     Delta(String),
@@ -94,18 +93,78 @@ impl PythonArguments {
     }
 }
 
-pub struct Agent {
-    openai: Arc<OpenAi>,
-    root: PathBuf,
+// Rewind has already selected the surviving entries. Keep only the latest snapshot,
+// and don't send any of them to the display history.
+fn take_python_store(history: &mut [Entry]) -> Option<String> {
+    let mut latest = None;
+    for entry in history {
+        if let Some(snapshot) = entry.take_python_store() {
+            latest = Some(snapshot);
+        }
+    }
+    latest
+}
+
+// Everything that changes together when opening or switching chats.
+struct Chat {
     session: Session,
     context: ModelContext,
     resources: Resources,
-    config: Config,
     settings: ModelSettings,
     system_prompt: String,
     usage: SessionUsage,
-    mcp: Mcp,
     python_store: Option<String>,
+}
+
+impl Chat {
+    fn open(
+        root: &std::path::Path,
+        config: &Config,
+        mut session: Session,
+    ) -> Result<(Self, OpenedChat)> {
+        let info = session.info.clone();
+        ensure!(
+            info.cwd.is_dir(),
+            "Session directory no longer exists: {}",
+            info.cwd.display()
+        );
+        let mut history = session.history()?;
+        let usage = session.usage()?;
+        let context = session.context()?;
+        session.release();
+
+        let settings = info.settings(config);
+        let system_prompt = settings.read_system_prompt(root)?;
+        let resources = Resources::load(root, &info.cwd);
+        let python_store = take_python_store(&mut history);
+        let view = OpenedChat {
+            info,
+            history,
+            usage: usage.clone(),
+            effort: settings.reasoning_effort.clone(),
+            skills: resources.skills().cloned().collect(),
+        };
+        Ok((
+            Self {
+                session,
+                context,
+                resources,
+                settings,
+                system_prompt,
+                usage,
+                python_store,
+            },
+            view,
+        ))
+    }
+}
+
+pub struct Agent {
+    openai: Arc<OpenAi>,
+    root: PathBuf,
+    config: Config,
+    chat: Chat,
+    mcp: Mcp,
     events: UnboundedSender<Event>,
 }
 
@@ -113,40 +172,32 @@ impl Agent {
     pub fn new(
         openai: Arc<OpenAi>,
         root: PathBuf,
-        mut session: Session,
-        config: Config,
-        usage: SessionUsage,
-        mcp: Mcp,
+        session: Session,
+        mut config: Config,
         events: UnboundedSender<Event>,
-    ) -> Result<(Self, Vec<Entry>)> {
-        let settings = session.info.settings(&config);
-        let system_prompt = settings.read_system_prompt(&root)?;
-        let context = session.context()?;
-        let history = session.history()?;
-        session.release();
-        let python_store = crate::session::python_store(&history);
-        let resources = Resources::load(&root, &session.info.cwd);
-        let agent = Self {
-            openai,
-            root,
-            session,
-            context,
-            resources,
-            config,
-            settings,
-            system_prompt,
-            usage,
-            mcp,
-            python_store,
-            events,
-        };
-        Ok((agent, history))
+    ) -> Result<(Self, OpenedChat)> {
+        let (chat, view) = Chat::open(&root, &config, session)?;
+        let mcp = Mcp::new(
+            root.clone(),
+            view.info.cwd.clone(),
+            std::mem::take(&mut config.mcp_servers),
+        )?;
+        Ok((
+            Self {
+                openai,
+                root,
+                config,
+                chat,
+                mcp,
+                events,
+            },
+            view,
+        ))
     }
 
     pub async fn run(mut self, mut commands: UnboundedReceiver<Command>) {
         self.mcp.start_connections();
         self.emit(Event::Mcp(self.mcp.monitors()));
-        self.emit(Event::Skills(self.resources.skills().cloned().collect()));
 
         let mut login: Option<(String, tokio_util::task::AbortOnDropHandle<Result<bool>>)> = None;
         let mut deferred = None;
@@ -230,12 +281,12 @@ impl Agent {
                 }
                 Command::SetModel(model) => {
                     self.change_settings(Some(model), None);
-                    self.session.release();
+                    self.chat.session.release();
                     continue;
                 }
                 Command::SetEffort(effort) => {
                     self.change_settings(None, Some(effort));
-                    self.session.release();
+                    self.chat.session.release();
                     continue;
                 }
                 Command::SwitchChat(id) => {
@@ -253,14 +304,14 @@ impl Agent {
                     let entry = Entry::Notice {
                         text: format!("{error:#}"),
                     };
-                    if self.session.is_writing() && self.session.record(&entry).is_err() {
+                    if self.chat.session.is_writing() && self.chat.session.record(&entry).is_err() {
                         self.emit(Event::Status(Some("Could not save the session")));
                     }
                     self.emit(Event::Entry(entry));
                     Outcome::Failed
                 }
             };
-            self.session.release();
+            self.chat.session.release();
             self.emit(Event::Finished(outcome));
         }
         self.mcp.close().await;
@@ -269,32 +320,33 @@ impl Agent {
     fn change_settings(&mut self, model: Option<String>, effort: Option<String>) {
         match self.save_settings(model, effort) {
             Ok(()) => self.emit(Event::SettingsChanged {
-                model: self.session.info.model.clone(),
-                effort: self.settings.reasoning_effort.clone(),
+                model: self.chat.session.info.model.clone(),
+                effort: self.chat.settings.reasoning_effort.clone(),
             }),
             Err(error) => self.emit(Event::SettingsError(format!("{error:#}"))),
         }
     }
 
     fn save_settings(&mut self, model: Option<String>, effort: Option<String>) -> Result<()> {
-        let mut info = self.session.info.clone();
-        let system_prompt = if let Some(model) = model {
+        let mut info = self.chat.session.info.clone();
+        let changing_model = model.is_some();
+        if let Some(model) = model {
             info.model = model;
-            Some(info.settings(&self.config).read_system_prompt(&self.root)?)
-        } else {
-            None
-        };
+        }
         if let Some(effort) = effort {
             info.effort_overrides.insert(info.model.clone(), effort);
         }
-
         let settings = info.settings(&self.config);
-        self.session
+        let system_prompt = changing_model
+            .then(|| settings.read_system_prompt(&self.root))
+            .transpose()?;
+        self.chat
+            .session
             .update_info(info)
             .context("Could not save chat settings")?;
-        self.settings = settings;
+        self.chat.settings = settings;
         if let Some(system_prompt) = system_prompt {
-            self.system_prompt = system_prompt;
+            self.chat.system_prompt = system_prompt;
         }
         Ok(())
     }
@@ -303,16 +355,20 @@ impl Agent {
         let _ = self.events.send(event);
     }
 
-    fn record(&mut self, entry: Entry) -> Result<()> {
-        self.session
+    fn record(&mut self, mut entry: Entry) -> Result<()> {
+        self.chat
+            .session
             .record(&entry)
             .context("Could not save the session event")?;
+        if let Some(snapshot) = entry.take_python_store() {
+            self.chat.python_store = Some(snapshot);
+        }
         self.emit(Event::Entry(entry));
         Ok(())
     }
 
     fn metric(&self, event: Value) -> bool {
-        if let Err(err) = self.session.metric(&event) {
+        if let Err(err) = self.chat.session.metric(&event) {
             self.emit(Event::MetricsError(format!(
                 "Could not save metrics: {err:#}"
             )));
@@ -322,7 +378,7 @@ impl Agent {
     }
 
     fn reload(&mut self) -> Result<()> {
-        let text = match self.context.reload()? {
+        let text = match self.chat.context.reload()? {
             None => return Ok(()),
             Some(ContextEdit::Ignored(error)) => format!("Ignored transcript edit: {error}"),
             Some(ContextEdit::Loaded { before, after }) => {
@@ -339,87 +395,60 @@ impl Agent {
     }
 
     fn fork(&mut self) -> Result<()> {
-        if self.session.begin_write()? {
+        if self.chat.session.begin_write()? {
             self.reload()?;
         }
         self.fork_snapshot()
     }
 
     fn prepare_write(&mut self) -> Result<()> {
-        if !self.session.begin_write()? {
+        if !self.chat.session.begin_write()? {
             self.fork_snapshot()?;
         }
         self.reload()
     }
 
     fn fork_snapshot(&mut self) -> Result<()> {
-        let (session, context) = self.session.fork(&self.root, &self.context)?;
-        self.usage = SessionUsage::default();
-        self.emit(Event::Usage(self.usage.clone()));
-        self.session = session;
-        self.context = context;
-        self.emit(Event::Forked(self.session.info.id));
+        let (session, context) = self.chat.session.fork(&self.root, &self.chat.context)?;
+        self.chat.usage = SessionUsage::default();
+        self.emit(Event::Usage(self.chat.usage.clone()));
+        self.chat.session = session;
+        self.chat.context = context;
+        self.emit(Event::Forked(self.chat.session.info.id));
         self.record(Entry::Notice {
-            text: format!("Forked into session {}.", self.session.info.id),
+            text: format!("Forked into session {}.", self.chat.session.info.id),
         })
     }
 
     async fn switch_chat(&mut self, id: Option<Uuid>) -> Result<OpenedChat> {
-        let mut session = match id {
+        let session = match id {
             Some(id) => Session::open(&self.root, id, None)?,
             None => {
                 let (models, _) = self.openai.cached_models();
                 let model = crate::openai::default_model(&models);
-                Session::create(&self.root, self.session.info.cwd.clone(), model)?
+                Session::create(&self.root, self.chat.session.info.cwd.clone(), model)?
             }
         };
-        let info = session.info.clone();
-        ensure!(
-            info.cwd.is_dir(),
-            "Session directory no longer exists: {}",
-            info.cwd.display()
-        );
-
-        let history = session.history()?;
-        let usage = session.usage()?;
-        let context = session.context()?;
-        session.release();
-        let settings = info.settings(&self.config);
-        let system_prompt = settings.read_system_prompt(&self.root)?;
-        let resources = Resources::load(&self.root, &info.cwd);
-        let skills = resources.skills().cloned().collect();
-        let effort = settings.reasoning_effort.clone();
-
-        self.mcp.switch_directory(info.cwd.clone()).await;
-        self.session = session;
-        self.context = context;
-        self.resources = resources;
-        self.settings = settings;
-        self.system_prompt = system_prompt;
-        self.usage = usage.clone();
-        self.python_store = crate::session::python_store(&history);
-        Ok(OpenedChat {
-            info,
-            history,
-            usage,
-            effort,
-            skills,
-        })
+        let (chat, view) = Chat::open(&self.root, &self.config, session)?;
+        self.mcp.switch_directory(view.info.cwd.clone()).await;
+        self.chat = chat;
+        Ok(view)
     }
 
     fn rewind(&mut self, index: usize) -> Result<()> {
         self.prepare_write()?;
-        let rewound = self
-            .session
-            .rewind(index, &mut self.context, &mut self.usage)?;
-        self.python_store = crate::session::python_store(&rewound.history);
+        let mut rewound =
+            self.chat
+                .session
+                .rewind(index, &mut self.chat.context, &mut self.chat.usage)?;
+        self.chat.python_store = take_python_store(&mut rewound.history);
         self.emit(Event::Rewound(rewound));
-        self.emit(Event::Usage(self.usage.clone()));
+        self.emit(Event::Usage(self.chat.usage.clone()));
         Ok(())
     }
 
     fn append_prompt(&mut self, prompt: Prompt) -> Result<Uuid> {
-        let expanded = self.resources.expand_skill(&prompt.text)?;
+        let expanded = self.chat.resources.expand_skill(&prompt.text)?;
         let prompt_id = Uuid::new_v4();
         let message =
             prompt.message(expanded.as_deref().unwrap_or(&prompt.text), Some(prompt_id))?;
@@ -427,7 +456,7 @@ impl Agent {
         let images = prompt
             .images
             .iter()
-            .map(|image| self.session.save_image(image))
+            .map(|image| self.chat.session.save_image(image))
             .collect::<Result<Vec<_>>>()?;
         self.record(Entry::User {
             text: prompt.text,
@@ -435,7 +464,7 @@ impl Agent {
             timestamp_ms: Some(timestamp_ms() as u64),
             images,
         })?;
-        self.context.append(vec![message])?;
+        self.chat.context.append(vec![message])?;
         Ok(prompt_id)
     }
 
@@ -451,7 +480,6 @@ impl Agent {
         let mut work_since = Instant::now();
 
         loop {
-            self.reload()?;
             // Apply changes before each request, without reordering other commands.
             while deferred.is_none()
                 && let Ok(command) = commands.try_recv()
@@ -481,8 +509,8 @@ impl Agent {
                 "duration_ms": started.elapsed().as_millis(),
                 "ttft_ms": first_token.map(|t| t.duration_since(started).as_millis()),
                 "prompt_id": prompt_id,
-                "model": self.session.info.model,
-                "reasoning_effort": self.settings.reasoning_effort,
+                "model": self.chat.session.info.model,
+                "reasoning_effort": self.chat.settings.reasoning_effort,
                 "tier": response.and_then(|r| r.tier.as_ref()),
                 "status": status,
                 "usage": response.and_then(|r| r.usage.as_ref()),
@@ -498,14 +526,14 @@ impl Agent {
                 final_started,
                 mut items,
                 usage,
-                tier,
+                ..
             } = result?;
             let input_tokens = usage.as_ref().map(|u| u.input_tokens).filter(|n| *n > 0);
             if recorded && let Some(usage) = usage {
-                self.usage.add(&self.session.info.model, usage, tier);
-                self.emit(Event::Usage(self.usage.clone()));
+                self.chat.usage.add(&self.chat.session.info.model, usage);
+                self.emit(Event::Usage(self.chat.usage.clone()));
             }
-            self.context.accept_edit()?;
+            self.chat.context.accept_edit()?;
 
             let has_calls = items.iter().any(|item| item["type"] == "function_call");
             // Include the last reasoning interval, but not time streaming the final reply.
@@ -533,7 +561,10 @@ impl Agent {
                     .context("OpenAI returned a tool call without an ID")?;
                 let (code, result) = self.execute(call, cancel).await;
                 let context = input_tokens.map(|input| {
-                    context_status(input, self.openai.context_window(&self.session.info.model))
+                    context_status(
+                        input,
+                        self.openai.context_window(&self.chat.session.info.model),
+                    )
                 });
                 results.push(json!({
                     "type": "function_call_output",
@@ -547,18 +578,15 @@ impl Agent {
                     work_ms: take_work_time(&mut work_since, Instant::now()),
                     code,
                     mcp_calls: result.mcp_calls,
-                    python_store: result.python_store.clone(),
+                    python_store: result.python_store,
                 })?;
-                if let Some(snapshot) = result.python_store {
-                    self.python_store = Some(snapshot);
-                }
             }
 
             let called_tool = !results.is_empty();
             // Adopt edits made while Python ran before appending this turn's calls and results.
             self.reload()?;
             items.extend(results);
-            self.context.append(items)?;
+            self.chat.context.append(items)?;
 
             if cancel.is_cancelled() {
                 return Ok(Outcome::Cancelled);
@@ -585,8 +613,8 @@ impl Agent {
              context usage approaches 85–90%.\n\n\
              To add an image, call image(path), or add an input_image part with a data URL to a user message's \
              content array in the transcript.",
-            self.session.info.cwd.display(),
-            self.context.path().display(),
+            self.chat.session.info.cwd.display(),
+            self.chat.context.path().display(),
         );
         let mut prompt = if self.mcp.configured() {
             format!(
@@ -596,18 +624,21 @@ impl Agent {
             prompt
         };
         prompt.push_str("\n\n");
-        prompt.push_str(self.system_prompt.trim_end());
-        self.resources.append_instructions(&mut prompt);
+        prompt.push_str(self.chat.system_prompt.trim_end());
+        self.chat.resources.append_instructions(&mut prompt);
         self.mcp.append_server_instructions(&mut prompt);
         prompt
     }
 
     async fn request(&mut self, first_token: &mut Option<Instant>) -> Result<Response> {
-        let error = match self.request_items(self.context.items(), first_token).await {
+        let error = match self
+            .request_items(self.chat.context.items(), first_token)
+            .await
+        {
             Err(error) if error.is::<RejectedTranscript>() => error,
             result => return result,
         };
-        let Some(fallback) = self.context.fallback_items() else {
+        let Some(fallback) = self.chat.context.fallback_items() else {
             return Err(error);
         };
 
@@ -618,7 +649,7 @@ impl Agent {
         };
 
         // A failure in both versions isn't evidence that the edit caused it.
-        let message = if self.context.revert_edit()? {
+        let message = if self.chat.context.revert_edit()? {
             "Restored the previous transcript."
         } else {
             "Used the previous transcript for this response; kept a newer edit."
@@ -665,8 +696,8 @@ impl Agent {
         };
         self.openai
             .respond(
-                &self.session.info,
-                &self.settings,
+                &self.chat.session.info,
+                &self.chat.settings,
                 &prompt,
                 items,
                 first_token,
@@ -710,12 +741,12 @@ impl Agent {
         self.emit(Event::Status(Some("Running")));
         let result = match runner::run(
             args.code.clone(),
-            &self.session.info.cwd,
+            &self.chat.session.info.cwd,
             &self.root,
-            self.context.path(),
+            self.chat.context.path(),
             cancel,
             &mut self.mcp,
-            self.python_store.as_deref(),
+            self.chat.python_store.as_deref(),
         )
         .await
         {

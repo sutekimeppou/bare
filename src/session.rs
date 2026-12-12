@@ -419,8 +419,7 @@ impl Session {
                     Metric::ModelCall {
                         model,
                         usage: Some(usage),
-                        tier,
-                    } => totals.add(&model, usage, tier),
+                    } => totals.add(&model, usage),
                     Metric::Rewind => totals.clear_last(),
                     _ => {}
                 }
@@ -468,7 +467,8 @@ impl Session {
             None => (self.rebuild_context(&history[..index])?, true),
         };
 
-        self.finish_rewind(index, items, context, usage)?;
+        self.finish_rewind(index, items, context)?;
+        usage.clear_last();
         history.truncate(index);
         Ok(Rewound {
             history,
@@ -520,12 +520,7 @@ impl Session {
         let path = self.dir.join("rewind.pending.json");
         if path.try_exists()? {
             let PendingRewind { keep, items } = read_json(&path)?;
-            self.finish_rewind(
-                keep,
-                items,
-                &mut ModelContext::empty(&self.dir),
-                &mut self.usage()?,
-            )?;
+            self.finish_rewind(keep, items, &mut ModelContext::empty(&self.dir))?;
             fs::remove_file(path)?;
         }
         Ok(())
@@ -536,7 +531,6 @@ impl Session {
         keep: usize,
         items: Vec<Value>,
         context: &mut ModelContext,
-        usage: &mut SessionUsage,
     ) -> Result<()> {
         let transcript = stage_json(&context.path(), &Transcript { items: &items })?;
         context.persist_editable(transcript)?;
@@ -544,7 +538,6 @@ impl Session {
         context.remove_backup()?;
         context.fallback = None;
         self.metric(&json!({"type": "rewind"}))?;
-        usage.clear_last();
         self.record(&Entry::Rewind { keep })
     }
 
@@ -596,7 +589,6 @@ enum Metric {
     ModelCall {
         model: String,
         usage: Option<Usage>,
-        tier: Option<String>,
     },
     Rewind,
     #[serde(other)]
@@ -606,23 +598,20 @@ enum Metric {
 #[derive(Clone, Default)]
 pub struct SessionUsage {
     pub model: String,
-    pub last: Usage,
-    pub tier: Option<String>,
+    pub last_input: u64,
     pub total_input: u64,
     pub total_output: u64,
     pub total_cached: u64,
     // Some responses have no cache breakdown.
     pub cache_reported_input: u64,
-    pub total_reasoning: u64,
 }
 
 impl SessionUsage {
     fn clear_last(&mut self) {
-        self.last = Usage::default();
-        self.tier = None;
+        self.last_input = 0;
     }
 
-    pub fn add(&mut self, model: &str, usage: Usage, tier: Option<String>) {
+    pub fn add(&mut self, model: &str, usage: Usage) {
         model.clone_into(&mut self.model);
         self.total_input += usage.input_tokens;
         self.total_output += usage.output_tokens;
@@ -635,13 +624,7 @@ impl SessionUsage {
             self.cache_reported_input += usage.input_tokens;
             self.total_cached += cached;
         }
-        self.total_reasoning += usage
-            .output_tokens_details
-            .as_ref()
-            .and_then(|d| d.reasoning_tokens)
-            .unwrap_or(0);
-        self.last = usage;
-        self.tier = tier;
+        self.last_input = usage.input_tokens;
     }
 }
 
@@ -843,11 +826,13 @@ impl ModelContext {
     }
 }
 
-pub fn python_store(history: &[Entry]) -> Option<String> {
-    history.iter().rev().find_map(|entry| match entry {
-        Entry::Activity { python_store, .. } => python_store.clone(),
-        _ => None,
-    })
+impl Entry {
+    pub fn take_python_store(&mut self) -> Option<String> {
+        match self {
+            Self::Activity { python_store, .. } => python_store.take(),
+            _ => None,
+        }
+    }
 }
 
 pub fn is_commentary(history: &[Entry], index: usize) -> bool {

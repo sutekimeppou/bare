@@ -262,14 +262,18 @@ pub struct View {
 
 impl View {
     pub fn new(
-        info: SessionInfo,
+        chat: agent::OpenedChat,
         root: PathBuf,
-        history: Vec<Entry>,
-        effort: Option<String>,
-        usage: SessionUsage,
         models: Vec<Model>,
         commands: UnboundedSender<Command>,
     ) -> Self {
+        let agent::OpenedChat {
+            info,
+            history,
+            effort,
+            usage,
+            skills,
+        } = chat;
         let prompt_entries = prompt_entries(&history);
         Self {
             info,
@@ -299,7 +303,7 @@ impl View {
             steering: Steering::default(),
             overlay: None,
             last_escape: None,
-            command_items: menu_items(Vec::new()),
+            command_items: menu_items(skills),
             command_index: 0,
             command_menu_hidden: false,
             clipboard: None,
@@ -1138,7 +1142,6 @@ impl View {
                     self.picker.load();
                 }
             }
-            agent::Event::Skills(skills) => self.command_items = menu_items(skills),
             agent::Event::Models(models) => self.models = models,
             agent::Event::Entry(entry) => {
                 let settles = matches!(
@@ -1238,15 +1241,11 @@ impl View {
             agent::Event::ChatResult(result) => match *result {
                 Ok(chat) => {
                     let mut view = Self::new(
-                        chat.info,
+                        chat,
                         self.root.clone(),
-                        chat.history,
-                        chat.effort,
-                        chat.usage,
                         std::mem::take(&mut self.models),
                         self.commands.clone(),
                     );
-                    view.command_items = menu_items(chat.skills);
                     view.picker.auth_url = self.picker.auth_url.take();
                     view.picker.signing_in = self.picker.signing_in.take();
                     view.picker.monitors = std::mem::take(&mut self.picker.monitors);
@@ -2256,8 +2255,8 @@ impl View {
 
     fn status_line(&self) -> String {
         let effort = self.selected_effort();
-        let input = (self.usage.model == self.info.model && self.usage.last.input_tokens > 0)
-            .then_some(self.usage.last.input_tokens);
+        let input = (self.usage.model == self.info.model && self.usage.last_input > 0)
+            .then_some(self.usage.last_input);
         let context_window = self
             .current_model()
             .and_then(|model| model.context_window)

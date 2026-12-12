@@ -82,7 +82,7 @@ async fn main() -> Result<()> {
         return runner::python_cli(&root, command).await;
     }
 
-    let mut config = config::Config::load(&root)?;
+    let config = config::Config::load(&root)?;
     if let Some(Command::Mcp(command)) = args.command {
         return mcp::Mcp::new(root, std::env::current_dir()?, config.mcp_servers)?
             .cli(command)
@@ -116,33 +116,11 @@ async fn main() -> Result<()> {
             Session::create(&root, std::env::current_dir()?, model)?
         }
     };
-    ensure!(
-        session.info.cwd.is_dir(),
-        "Session directory no longer exists: {}",
-        session.info.cwd.display()
-    );
-
-    let settings = session.info.settings(&config);
-    let mcp = mcp::Mcp::new(
-        root.clone(),
-        session.info.cwd.clone(),
-        std::mem::take(&mut config.mcp_servers),
-    )?;
-    let usage = session.usage()?;
     let (commands, command_rx) = mpsc::unbounded_channel();
     let (event_tx, events) = mpsc::unbounded_channel();
-    let info = session.info.clone();
     let openai = Arc::new(openai);
     let refresh_events = event_tx.downgrade();
-    let (agent, history) = agent::Agent::new(
-        openai.clone(),
-        root.clone(),
-        session,
-        config,
-        usage.clone(),
-        mcp,
-        event_tx,
-    )?;
+    let (agent, chat) = agent::Agent::new(openai.clone(), root.clone(), session, config, event_tx)?;
     let catalog_refresh = (!catalog_fresh).then(|| {
         tokio::spawn(async move {
             if let Ok(models) = openai.models().await
@@ -153,19 +131,7 @@ async fn main() -> Result<()> {
         })
     });
     let worker = tokio::spawn(agent.run(command_rx));
-    let result = tui::run(
-        tui::View::new(
-            info,
-            root.clone(),
-            history,
-            settings.reasoning_effort,
-            usage,
-            models,
-            commands,
-        ),
-        events,
-    )
-    .await;
+    let result = tui::run(tui::View::new(chat, root.clone(), models, commands), events).await;
     if let Some(refresh) = catalog_refresh {
         refresh.abort();
     }
