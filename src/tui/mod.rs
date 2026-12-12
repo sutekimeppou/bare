@@ -2288,14 +2288,14 @@ impl View {
             Overlay::Help => (
                 " Keys ",
                 vec![
-                    Line::from("Enter send · Shift+Enter / Ctrl+J newline"),
-                    Line::from("Esc stop · F10 quit"),
+                    Line::from("Enter send    Shift+Enter / Ctrl+J newline"),
+                    Line::from("Esc stop    F10 quit"),
                     Line::from("Ctrl+C clear draft or quit if empty"),
                     Line::from("Drag to copy chat text"),
                     Line::from("Use terminal shortcuts to open web links and paste text"),
                     Line::from("Ctrl+V pastes from the host; drop an image file to attach"),
-                    Line::from("Page Up / Down scroll · Ctrl+End latest · Up / Down recall"),
-                    Line::from("/ opens the command menu · Shift+Tab cycles reasoning effort"),
+                    Line::from("Page Up / Down scroll    Ctrl+End latest    Up / Down recall"),
+                    Line::from("/ opens the command menu    Shift+Tab cycles reasoning effort"),
                 ],
             ),
             Overlay::Session => {
