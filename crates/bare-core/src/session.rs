@@ -598,6 +598,42 @@ pub enum ContextEdit {
     Ignored(String),
 }
 
+// Workers edit private copies. Never publish a copy over newer conversation items.
+pub(crate) struct WorkingCopy {
+    dir: tempfile::TempDir,
+    base: FileStamp,
+    initial: FileStamp,
+}
+
+impl WorkingCopy {
+    pub(crate) fn path(&self) -> PathBuf {
+        self.dir.path().join("transcript.json")
+    }
+
+    pub(crate) fn publish(&self, context: &ModelContext) -> Result<()> {
+        let path = self.path();
+        let metadata = path.symlink_metadata()?;
+        ensure!(metadata.is_file(), "Expected a regular transcript file");
+        if FileStamp::of(&metadata) == self.initial {
+            return Ok(());
+        }
+        let edited = ModelContext::open(self.dir.path())?;
+        let target = context.path();
+        let staged = stage_json(
+            &target,
+            &Transcript {
+                items: edited.items(),
+            },
+        )?;
+        ensure!(
+            FileStamp::of(&target.metadata()?) == self.base,
+            "Transcript changed while Python was running. Retry on a fresh copy."
+        );
+        staged.persist(target)?;
+        Ok(())
+    }
+}
+
 pub struct ModelContext {
     dir: PathBuf,
     items: Vec<Value>,
@@ -634,6 +670,19 @@ impl ModelContext {
     #[must_use]
     pub(crate) fn items(&self) -> &[Value] {
         &self.items
+    }
+
+    pub(crate) fn working_copy(&self) -> Result<WorkingCopy> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("transcript.json");
+        let source = self.path();
+        let base = FileStamp::of(&source.metadata()?);
+        fs::copy(source, &path)?;
+        Ok(WorkingCopy {
+            dir,
+            base,
+            initial: FileStamp::of(&path.metadata()?),
+        })
     }
 
     fn read_editable(&self) -> Result<Option<(Vec<Value>, FileStamp)>> {

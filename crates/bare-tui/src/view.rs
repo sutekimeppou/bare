@@ -43,6 +43,7 @@ impl View {
             flash: None,
             cancel: None,
             steering: Steering::default(),
+            tasks: Vec::new(),
             overlay: None,
             last_escape: None,
             command_items: menu_items(skills),
@@ -213,6 +214,7 @@ impl View {
             tokio::select! {
                 _ = hangup.recv() => return Ok(Exit::Disconnected),
                 _ = terminal_check.tick() => {
+                    dirty |= matches!(self.overlay,Some(Overlay::Tasks(_)));
                     if let Some(started) = self.work_started
                         && self.draft_phase != Some(MessagePhase::FinalAnswer)
                         && (self.draft.is_empty() || self.draft_phase == Some(MessagePhase::Commentary))
@@ -418,7 +420,13 @@ impl View {
 
         self.draw_chat(frame.buffer_mut(), links, chat, self.scroll);
         let cursor = self.composer.draw(frame, input, self.overlay.is_none());
-        draw_footer(frame, footer, self.status_line(), &self.status);
+        draw_footer(
+            frame,
+            footer,
+            self.status_line(),
+            &self.status,
+            self.tasks.len(),
+        );
         if let Some(overlay) = self.overlay {
             self.draw_overlay(frame, links, chat, overlay);
         }
@@ -508,13 +516,53 @@ impl View {
             (None, None) => "context pending".into(),
         };
         let mut parts = vec![self.info.model.clone(), effort.into(), context];
-        if let Some(flash) = &self.flash {
-            parts.push(flash.clone());
-        }
         if self.top.is_some() {
             parts.push("Ctrl+End latest".into());
         }
+        if let Some(flash) = &self.flash {
+            parts.push(flash.clone());
+        }
         clean(&parts.join(" "))
+    }
+
+    fn task_rows(&self, selected: usize, max_rows: usize) -> Vec<Line<'static>> {
+        let mut rows = Vec::new();
+        if self.tasks.is_empty() {
+            rows.push(Line::from("No background tasks"));
+        }
+        for (index, task) in self
+            .tasks
+            .iter()
+            .enumerate()
+            .skip((selected + 1).saturating_sub(max_rows))
+        {
+            let state = if task.cancel.is_cancelled() {
+                "Stopping "
+            } else {
+                ""
+            };
+            let line = Line::from(format!(
+                "#{} {state}{}",
+                task.id,
+                prompt_preview(&task.code, 70)
+            ));
+            rows.push(if index == selected {
+                line.reversed()
+            } else {
+                line
+            });
+        }
+        if let Some(task) = self.tasks.get(selected) {
+            let output = (task.preview)();
+            let available = max_rows.saturating_sub(rows.len());
+            let tail = output.lines().rev().take(available).collect::<Vec<_>>();
+            rows.extend(
+                tail.into_iter()
+                    .rev()
+                    .map(|line| Line::from(clean(line)).dim()),
+            );
+        }
+        rows
     }
 
     fn draw_overlay(&self, frame: &mut Frame, links: &mut Links, chat: Rect, overlay: Overlay) {
@@ -524,6 +572,10 @@ impl View {
         let width = chat.width.min(76);
         let max_rows = usize::from(chat.height - 2).min(14);
         let (title, rows) = match overlay {
+            Overlay::Tasks(selected) => {
+                let rows = self.task_rows(selected, max_rows);
+                (" Tasks   ↑/↓ select   x stop   Esc close ", rows)
+            }
             Overlay::Help => (
                 " Keys ",
                 vec![
@@ -599,12 +651,27 @@ fn tokens(count: u64) -> String {
     }
 }
 
-fn draw_footer(frame: &mut Frame, footer: Rect, details_text: String, status: &Status) {
+fn draw_footer(
+    frame: &mut Frame,
+    footer: Rect,
+    details_text: String,
+    status: &Status,
+    tasks: usize,
+) {
     let activity = match status {
         Status::Working(Some(label)) => *label,
         _ => "",
     };
-    let activity = Line::from(activity).dim().right_aligned();
+    let mut activity = Line::from(activity);
+    if tasks > 0 {
+        let suffix = if tasks == 1 { "" } else { "s" };
+        let gap = if activity.width() == 0 { "" } else { "  " };
+        let count = format!("{tasks} background task{suffix}{gap}");
+        if details_text.width() + count.width() + activity.width() < usize::from(footer.width) {
+            activity.spans.insert(0, count.into());
+        }
+    }
+    let activity = activity.dim().right_aligned();
     let [details, label] = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(super::cell(activity.width())),

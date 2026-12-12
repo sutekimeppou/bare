@@ -8,5 +8,6 @@ workspace = true
 
 [dependencies]
 tokio.workspace = true
+tokio-util.workspace = true
 serde.workspace = true
 uuid.workspace = true

@@ -117,7 +117,14 @@ impl View {
         let inner_width = branch_content_width(width);
         for (index, (offset, entry)) in details.enumerate() {
             let first = document.rows.len();
-            if let Entry::Activity { detail, code, .. } = entry {
+            if let Entry::Activity {
+                detail,
+                code,
+                summary,
+                ..
+            } = entry
+            {
+                let source = code.as_deref().unwrap_or(summary);
                 let input = ToolToggle::Input(start + offset);
                 if expanded_tools.contains(&input) {
                     Self::draw_expanded_tool(
@@ -125,11 +132,11 @@ impl View {
                         document,
                         inner_width,
                         start + offset,
-                        code.as_deref(),
+                        (source, code.is_some()),
                         detail,
                     );
                 } else {
-                    let code = clean(code.as_deref().unwrap_or("Python input not saved"));
+                    let code = clean(source);
                     let preview = preview_body(&code)
                         .split_whitespace()
                         .collect::<Vec<_>>()
@@ -165,11 +172,10 @@ impl View {
         document: &mut Timeline,
         width: usize,
         index: usize,
-        code: Option<&str>,
+        (source, saved): (&str, bool),
         detail: &str,
     ) {
-        let saved = code.is_some();
-        let code = clean(code.unwrap_or("Python input not saved"));
+        let code = clean(source);
         let (code, language) = if code.trim().is_empty() {
             ("(empty Python input)", None)
         } else {
@@ -433,7 +439,15 @@ fn activity_counts(entries: &[Entry]) -> (Vec<(Item<'_>, u64)>, bool) {
             }
         }
 
-        let shell_count = match summary.as_str() {
+        // Yields and waits describe the same work, not additional calls.
+        if summary.starts_with("Execution running with ID ") {
+            continue;
+        }
+        let outcome = summary
+            .strip_prefix("Execution #")
+            .and_then(|text| text.split_once(" finished: "))
+            .map_or(summary.as_str(), |(_, outcome)| outcome);
+        let shell_count = match outcome {
             "Python failed" => Some(0),
             _ => *shell_count,
         };
@@ -442,7 +456,9 @@ fn activity_counts(entries: &[Entry]) -> (Vec<(Item<'_>, u64)>, bool) {
                 add(Item::Ran("Python call"), 1);
             }
             Some(count) if actions.is_empty() => add(Item::Ran("shell command"), count),
-            None => add(Item::Other(summary), 1),
+            // Older journals also recorded a collected result without its counts.
+            None if outcome != summary && outcome.starts_with("Ran ") => {}
+            None => add(Item::Other(outcome), 1),
             _ => {}
         }
         for (server, count) in mcp_calls {
@@ -494,6 +510,11 @@ fn activity_summary(entries: &[Entry], width: usize) -> String {
     if parts.is_empty() {
         return if inspected_git {
             "Checked Git"
+        } else if entries
+            .iter()
+            .any(|entry| matches!(entry, Entry::Activity { .. }))
+        {
+            "Python"
         } else {
             "Commentary"
         }

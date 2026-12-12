@@ -3,23 +3,23 @@
     reason = "Internal workspace APIs; repository policy excludes documentation"
 )]
 mod activity;
+mod capture;
+pub use capture::Capture;
 pub mod attachments;
 mod python;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Arc;
 use std::{fs, io};
 
 use anyhow::{Context, Result, ensure};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, setsid};
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::attachments::{MAX_SOURCE_BYTES, data_url, read_file};
@@ -35,7 +35,12 @@ const STORE_TOTAL_LIMIT: usize = 1024 * 1024;
 // The ASCII snapshot may use six bytes per UTF-16 code unit, plus JSON object
 // syntax. Each value starts with an ASCII character, leaving room for its entry's syntax.
 const STORE_SNAPSHOT_LIMIT: usize = STORE_TOTAL_LIMIT * 6 + 2;
-const DEADLINE: Duration = Duration::from_secs(120);
+struct ProcessGroup(Pid);
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        let _ = killpg(self.0, Signal::SIGKILL);
+    }
+}
 
 pub struct ToolResult {
     pub summary: String,
@@ -85,15 +90,60 @@ impl ToolResult {
     }
 }
 
+pub struct Execution {
+    pub code: String,
+    pub capture: Arc<Capture>,
+    pub python_store: Option<String>,
+}
+
+fn worker_command(
+    interpreter: PathBuf,
+    artifacts: &Path,
+    socket: Option<&Path>,
+    marker: &str,
+    transcript: &Path,
+) -> Command {
+    let mut command = Command::new(interpreter);
+    command
+        .args(["-I", "-u", "-c", WORKER])
+        .arg(artifacts)
+        .arg(socket.unwrap_or(Path::new("")))
+        .arg(MAX_SOURCE_BYTES.to_string())
+        .arg(IMAGE_STAGING_LIMIT.to_string())
+        .arg(STORE_VALUE_LIMIT.to_string())
+        .arg(STORE_TOTAL_LIMIT.to_string())
+        .arg(marker)
+        .arg(transcript)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENAI_ACCESS_TOKEN")
+        .env_remove(bare_proto::TOKEN_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    // A new session detaches the worker from the TUI's terminal and makes it a group leader.
+    // SAFETY: setsid is async-signal-safe, and converting Errno does not allocate.
+    unsafe {
+        command.pre_exec(|| setsid().map(|_| ()).map_err(io::Error::from));
+    }
+
+    command
+}
+
 pub async fn run(
-    code: String,
+    execution: Execution,
     cwd: &Path,
     root: &Path,
     transcript: PathBuf,
     cancel: &CancellationToken,
     socket: Option<&Path>,
-    python_store: Option<&str>,
 ) -> Result<ToolResult> {
+    let Execution {
+        code,
+        capture,
+        python_store,
+    } = execution;
     let interpreter = tokio::select! {
         biased;
         () = cancel.cancelled() => {
@@ -107,31 +157,9 @@ pub async fn run(
         tokio::fs::write(artifacts.path().join("store-input.json"), snapshot).await?;
     }
 
-    let mut command = Command::new(interpreter);
-    command
-        .args(["-I", "-u", "-c", WORKER])
-        .arg(artifacts.path())
-        .arg(socket.unwrap_or(Path::new("")))
-        .arg(MAX_SOURCE_BYTES.to_string())
-        .arg(IMAGE_STAGING_LIMIT.to_string())
-        .arg(STORE_VALUE_LIMIT.to_string())
-        .arg(STORE_TOTAL_LIMIT.to_string())
-        .current_dir(cwd)
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("OPENAI_ACCESS_TOKEN")
-        .env("BARE_HOME", root)
-        .env_remove(bare_proto::TOKEN_ENV)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    // A new session detaches the worker from the TUI's terminal and makes it a group leader.
-    // SAFETY: setsid is async-signal-safe, and converting Errno does not allocate.
-    unsafe {
-        command.pre_exec(|| setsid().map(|_| ()).map_err(io::Error::from));
-    }
-
+    let marker = uuid::Uuid::new_v4().to_string();
+    let mut command = worker_command(interpreter, artifacts.path(), socket, &marker, &transcript);
+    command.current_dir(cwd).env("BARE_HOME", root);
     let mut child = command
         .spawn()
         .context("Could not start Bare's Python in the session directory")?;
@@ -142,12 +170,15 @@ pub async fn run(
             .context("Python process has no PID")?
             .cast_signed(),
     );
+    let group = ProcessGroup(group);
     let mut stdin = child.stdin.take().context("Python has no stdin pipe")?;
-    let stdout = tokio::spawn(collect(
+    let stdout = tokio::spawn(capture.clone().collect(
         child.stdout.take().context("Python has no stdout pipe")?,
+        Some(format!("\0{marker}")),
     ));
-    let stderr = tokio::spawn(collect(
+    let stderr = tokio::spawn(capture.clone().collect(
         child.stderr.take().context("Python has no stderr pipe")?,
+        None,
     ));
     let input = tokio::spawn(async move { stdin.write_all(code.as_bytes()).await });
 
@@ -155,21 +186,17 @@ pub async fn run(
         biased;
         () = cancel.cancelled() => (None, Some("Interrupted")),
         status = child.wait() => (Some(status), None),
-        () = sleep(DEADLINE) => (None, Some("Timed out after 120 seconds")),
     };
     // Kill remaining descendants too, including commands left running by an exited Python process.
-    let _ = killpg(group, Signal::SIGKILL);
+    drop(group);
     let status = match status {
         Some(status) => status?,
         None => child.wait().await?,
     };
     input.abort();
 
-    let (stdout, stderr) = tokio::join!(finish_capture(stdout), finish_capture(stderr));
-    let mut detail = stdout;
-    if !stderr.is_empty() {
-        append_line(&mut detail, &format!("[stderr]\n{stderr}"));
-    }
+    tokio::join!(capture::finish(stdout), capture::finish(stderr));
+    let mut detail = capture.take(true);
     if let Some(reason) = interrupted {
         append_line(
             &mut detail,
@@ -187,8 +214,7 @@ pub async fn run(
 
     let (commands, images, actions) = collect_artifacts(artifacts, transcript, &mut detail).await?;
     let summary = match (interrupted, status.success(), commands) {
-        (Some("Interrupted"), _, _) => "Interrupted Python".to_owned(),
-        (Some(_), _, _) => "Python timed out".to_owned(),
+        (Some(_), _, _) => "Interrupted Python".to_owned(),
         (None, false, _) => "Python failed".to_owned(),
         (None, true, 0) => "Ran Python".to_owned(),
         (None, true, 1) => "Ran 1 shell command".to_owned(),
@@ -264,44 +290,26 @@ async fn read_store(dir: &Path) -> Result<Option<String>> {
     Ok(Some(snapshot))
 }
 
-async fn collect(mut reader: impl AsyncRead + Unpin) -> String {
-    let mut output = Vec::new();
-    let mut buffer = [0; 4096];
-    let mut clipped = false;
-    let mut failed = false;
-
-    loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) => break,
-            Ok(read) => {
-                let keep = read.min(OUTPUT_LIMIT - output.len());
-                output.extend_from_slice(&buffer[..keep]);
-                clipped |= keep < read;
-            }
-            Err(_) => {
-                failed = true;
-                break;
-            }
+pub fn merge_store(current: Option<&str>, changes: &str) -> Result<String> {
+    // Preserve Python integers and the original JSON encoding of each value.
+    type Entries<'a> = BTreeMap<String, &'a serde_json::value::RawValue>;
+    let mut store: Entries = serde_json::from_str(current.unwrap_or("{}"))?;
+    for (key, value) in serde_json::from_str::<Entries>(changes)? {
+        if value.get() == "null" {
+            store.remove(&key);
+        } else {
+            store.insert(key, value);
         }
     }
-
-    let mut output = String::from_utf8_lossy(&output).into_owned();
-    if clipped {
-        append_line(&mut output, "[Output clipped after 24 KiB]");
-    }
-    if failed {
-        append_line(&mut output, "[Could not read remaining output]");
-    }
-    output
-}
-
-async fn finish_capture(mut task: JoinHandle<String>) -> String {
-    if let Ok(output) = timeout(Duration::from_secs(1), &mut task).await {
-        output.unwrap_or_else(|_| "[Could not collect output]".to_owned())
-    } else {
-        task.abort();
-        "[An output pipe remained open after Python stopped]".to_owned()
-    }
+    let cost = store
+        .iter()
+        .map(|(key, value)| key.encode_utf16().count() + value.get().encode_utf16().count())
+        .sum::<usize>();
+    ensure!(
+        cost <= STORE_TOTAL_LIMIT,
+        "Concurrent writes exceeded Python store capacity"
+    );
+    Ok(serde_json::to_string(&store)?)
 }
 
 fn load_images(dir: &Path) -> (Vec<String>, Vec<String>) {

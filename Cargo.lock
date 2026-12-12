@@ -247,6 +247,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 

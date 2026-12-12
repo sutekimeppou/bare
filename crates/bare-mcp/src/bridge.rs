@@ -73,15 +73,14 @@ impl Bridge {
         &self.path
     }
 
-    pub async fn serve(&self, mcp: &mut Mcp, calls: &mut BTreeMap<String, usize>) -> Result<()> {
-        let mcp = Mutex::new(mcp);
+    pub async fn serve(&self, mcp: &Mutex<Mcp>, calls: &mut BTreeMap<String, usize>) -> Result<()> {
         let calls = std::sync::Mutex::new(calls);
         let mut peers = FuturesUnordered::new();
         loop {
             tokio::select! {
                 incoming = self.listener.accept(), if peers.len() < MAX_PEERS => {
                     let (peer, _) = incoming?;
-                    peers.push(serve_peer(peer, &mcp, &calls));
+                    peers.push(serve_peer(peer, mcp, &calls));
                 }
                 _ = peers.next(), if !peers.is_empty() => {}
             }
@@ -91,7 +90,7 @@ impl Bridge {
 
 async fn serve_peer(
     mut peer: UnixStream,
-    mcp: &Mutex<&mut Mcp>,
+    mcp: &Mutex<Mcp>,
     calls: &std::sync::Mutex<&mut BTreeMap<String, usize>>,
 ) {
     let response = match dispatch(&mut peer, mcp, calls).await {
@@ -115,7 +114,7 @@ async fn serve_peer(
 
 async fn dispatch(
     peer: &mut UnixStream,
-    mcp: &Mutex<&mut Mcp>,
+    mcp: &Mutex<Mcp>,
     calls: &std::sync::Mutex<&mut BTreeMap<String, usize>>,
 ) -> Result<Value> {
     let size = peer.read_u32().await? as usize;

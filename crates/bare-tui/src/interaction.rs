@@ -61,6 +61,19 @@ impl View {
 
         let last_escape = self.last_escape.take();
         if self.overlay.is_some() {
+            if let Some(super::Overlay::Tasks(index)) = &mut self.overlay
+                && !self.tasks.is_empty()
+            {
+                let count = self.tasks.len();
+                match key.code {
+                    KeyCode::Up => *index = (*index + count - 1) % count,
+                    KeyCode::Down => *index = (*index + 1) % count,
+                    KeyCode::Char('x') if key.kind == KeyEventKind::Press => {
+                        self.tasks[*index].cancel.cancel();
+                    }
+                    _ => {}
+                }
+            }
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
                 self.overlay = None;
             }

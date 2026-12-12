@@ -97,10 +97,11 @@ pub enum Builtin {
     New,
     Resume,
     Session,
+    Tasks,
 }
 
 impl Builtin {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Copy,
         Self::Fork,
         Self::Help,
@@ -112,6 +113,7 @@ impl Builtin {
         Self::New,
         Self::Resume,
         Self::Session,
+        Self::Tasks,
     ];
 
     #[must_use]
@@ -128,6 +130,7 @@ impl Builtin {
             Self::New => "/new",
             Self::Resume => "/resume",
             Self::Session => "/session",
+            Self::Tasks => "/tasks",
         }
     }
 
@@ -144,6 +147,7 @@ impl Builtin {
             Self::Effort => "Change reasoning effort for this model",
             Self::New => "Start a new chat",
             Self::Resume => "Resume a saved chat",
+            Self::Tasks => "Inspect or stop background Python tasks",
             Self::Session => "Show session details and token totals",
         }
     }
@@ -377,6 +381,13 @@ impl Steering {
     }
 }
 
+pub struct BackgroundTask {
+    pub id: u64,
+    pub code: String,
+    pub preview: Box<dyn Fn() -> String + Send + Sync>,
+    pub cancel: tokio_util::sync::CancellationToken,
+}
+
 pub enum Command<C> {
     ListChats,
     LoadMcp,
@@ -401,6 +412,8 @@ pub enum Command<C> {
 }
 
 pub enum Event {
+    Background(BackgroundTask),
+    TaskFinished(u64, String),
     Chats(Result<(Vec<SavedChat>, usize), String>),
     RecallImages(Uuid, Result<Vec<Image>, String>),
     Attached(Uuid, Result<Paste, String>),

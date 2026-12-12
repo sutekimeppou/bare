@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -13,12 +13,12 @@ use crate::config;
 use crate::openai::{InterruptedStream, OpenAi, RejectedTranscript, Response, ResponseDelta};
 use crate::resources::Resources;
 use crate::session::{ContextEdit, ModelContext, Session};
-use bare_mcp::{self as mcp, AuthAction, Bridge, Mcp};
+use bare_mcp::{self as mcp, AuthAction, Mcp};
 use bare_proto::{
     Config, Entry, Event, ModelSettings, OpenedChat, Outcome, Prompt, SessionUsage, SkillInfo,
     Steering, TranscriptEdit,
 };
-use bare_runtime::{self as runner, ToolResult, attachments};
+use bare_runtime::{ToolResult, attachments};
 type Login = (String, tokio_util::task::AbortOnDropHandle<Result<bool>>);
 type Command = bare_proto::Command<CancellationToken>;
 const STREAM_RETRIES: [(u64, &str); 3] = [
@@ -27,16 +27,7 @@ const STREAM_RETRIES: [(u64, &str); 3] = [
     (8, "Retrying (3/3)"),
 ];
 
-#[derive(Deserialize)]
-struct PythonArguments {
-    code: String,
-}
-
-impl PythonArguments {
-    fn parse(call: &Value) -> serde_json::Result<Self> {
-        serde_json::from_str(call["arguments"].as_str().unwrap_or_default())
-    }
-}
+mod jobs;
 
 // Everything that changes together when opening or switching chats.
 struct Chat {
@@ -103,7 +94,9 @@ pub struct Agent {
     root: PathBuf,
     config: Config,
     chat: Chat,
-    mcp: Mcp,
+    mcp: Arc<Mutex<Mcp>>,
+    has_mcp: bool,
+    jobs: jobs::Jobs,
     mcp_prompt: String,
     events: UnboundedSender<Event>,
 }
@@ -128,7 +121,9 @@ impl Agent {
                 root,
                 config,
                 chat,
-                mcp,
+                has_mcp: mcp.configured(),
+                mcp: Arc::new(Mutex::new(mcp)),
+                jobs: jobs::Jobs::default(),
                 mcp_prompt: String::new(),
                 events,
             },
@@ -188,6 +183,7 @@ impl Agent {
 
     async fn mcp_auth(&mut self, name: &str, action: AuthAction, login: &mut Option<Login>) {
         let events = self.events.clone();
+        let mut mcp = self.mcp.lock().await;
         let message = match action {
             AuthAction::Cancel => {
                 if let Some((_, task)) = login.take() {
@@ -197,7 +193,7 @@ impl Agent {
                 "Sign-in cancelled".into()
             }
             _ if login.is_some() => "Another sign-in is in progress".into(),
-            AuthAction::Login => match self.mcp.login(name, move |url| {
+            AuthAction::Login => match mcp.login(name, move |url| {
                 events
                     .send(Event::McpAuthUrl(url.to_owned()))
                     .map_err(|_| anyhow::anyhow!("The interface closed"))
@@ -209,10 +205,10 @@ impl Agent {
                 }
                 Err(error) => format!("{name} sign-in failed: {error}"),
             },
-            AuthAction::Logout => match self.mcp.logout(name).await {
+            AuthAction::Logout => match mcp.logout(name).await {
                 Ok(()) => {
-                    self.mcp.manage(name, mcp::Action::Reconnect).await;
-                    self.mcp.load_views(&self.events);
+                    mcp.manage(name, mcp::Action::Reconnect).await;
+                    mcp.load_views(&self.events);
                     format!("Signed out of {name}")
                 }
                 Err(error) => format!("{name} sign-out failed: {error}"),
@@ -269,6 +265,13 @@ impl Agent {
                 command
             } else {
                 tokio::select! {
+                    done = self.jobs.next(), if self.jobs.active() => {
+                        if let Err(err) = self.complete(done, None) {
+                            self.emit(Event::MetricsError(format!("Could not save Python result: {err:#}")));
+                        }
+                        self.release_idle();
+                        continue;
+                    }
                     command = commands.recv() => match command {
                         Some(command) => command,
                         None => break,
@@ -277,8 +280,8 @@ impl Agent {
                         let (name, _) = login.take().expect("completed login");
                         let message = match result {
                             Ok(Ok(true)) => {
-                                self.mcp.manage(&name, mcp::Action::Reconnect).await;
-                                self.mcp.load_views(&self.events);
+                                self.mcp.lock().await.manage(&name, mcp::Action::Reconnect).await;
+                                self.mcp.lock().await.load_views(&self.events);
                                 format!("Signed in to {name}")
                             }
                             Ok(Ok(false)) => format!("{name} allows unauthenticated connections"),
@@ -297,7 +300,7 @@ impl Agent {
                     unreachable!()
                 }
                 Command::LoadMcp => {
-                    self.mcp.load_views(&self.events);
+                    self.mcp.lock().await.load_views(&self.events);
                     continue;
                 }
                 Command::Send {
@@ -313,18 +316,20 @@ impl Agent {
                     continue;
                 }
                 Command::Mcp(name, action) => {
-                    self.mcp.manage(&name, action).await;
-                    self.mcp.load_views(&self.events);
+                    let mut mcp = self.mcp.lock().await;
+                    mcp.manage(&name, action).await;
+                    self.has_mcp = mcp.configured();
+                    mcp.load_views(&self.events);
                     continue;
                 }
                 Command::SetModel(model) => {
                     self.change_settings(Some(model), None);
-                    self.chat.session.release();
+                    self.release_idle();
                     continue;
                 }
                 Command::SetEffort(effort) => {
                     self.change_settings(None, Some(effort));
-                    self.chat.session.release();
+                    self.release_idle();
                     continue;
                 }
                 Command::SwitchChat(id) => {
@@ -334,27 +339,44 @@ impl Agent {
                     )));
                     continue;
                 }
-                Command::Fork => self.fork().map(|()| Outcome::Done),
-                Command::Rewind(index) => self.rewind(index).map(|()| Outcome::Done),
-            };
-            let outcome = match result {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    self.emit(Event::ClearDraft);
-                    let entry = Entry::Notice {
-                        text: format!("{error:#}"),
-                    };
-                    if self.chat.session.is_writing() && self.chat.session.record(&entry).is_err() {
-                        self.emit(Event::Status(Some("Could not save the session")));
-                    }
-                    self.emit(Event::Entry(entry));
-                    Outcome::Failed
+                Command::Fork => {
+                    self.stop_jobs().await;
+                    self.fork().map(|()| Outcome::Done)
+                }
+                Command::Rewind(index) => {
+                    self.stop_jobs().await;
+                    self.rewind(index).map(|()| Outcome::Done)
                 }
             };
-            self.chat.session.release();
-            self.emit(Event::Finished(outcome));
+            self.finish_command(result);
         }
-        self.mcp.close().await;
+        self.stop_jobs().await;
+        self.mcp.lock().await.close().await;
+    }
+
+    fn finish_command(&mut self, result: Result<Outcome>) {
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.emit(Event::ClearDraft);
+                let entry = Entry::Notice {
+                    text: format!("{error:#}"),
+                };
+                if self.chat.session.is_writing() && self.chat.session.record(&entry).is_err() {
+                    self.emit(Event::Status(Some("Could not save the session")));
+                }
+                self.emit(Event::Entry(entry));
+                Outcome::Failed
+            }
+        };
+        self.release_idle();
+        self.emit(Event::Finished(outcome));
+    }
+
+    fn release_idle(&mut self) {
+        if !self.jobs.active() {
+            self.chat.session.release();
+        }
     }
 
     fn change_settings(&mut self, model: Option<String>, effort: Option<String>) {
@@ -478,7 +500,12 @@ impl Agent {
             Session::create(&self.root, self.chat.session.info.cwd.clone(), model)?
         };
         let (chat, view) = Chat::open(&self.root, &self.config, session)?;
-        self.mcp.switch_directory(view.info.cwd.clone()).await;
+        self.stop_jobs().await;
+        self.mcp
+            .lock()
+            .await
+            .switch_directory(view.info.cwd.clone())
+            .await;
         self.chat = chat;
         Ok(view)
     }
@@ -536,12 +563,45 @@ impl Agent {
     }
 
     async fn prepare_mcp(&mut self, cancel: &CancellationToken) {
-        if let Some((prompt, failed)) = cancel.run_until_cancelled(self.mcp.instructions()).await {
+        if let Some((prompt, failed)) = cancel
+            .run_until_cancelled(async { self.mcp.lock().await.instructions().await })
+            .await
+        {
             self.mcp_prompt = prompt;
             if !failed.is_empty() {
                 self.metric(&json!({"type": "mcp_skill_discovery_failed", "servers": failed}));
             }
         }
+    }
+
+    async fn run_tool(
+        &mut self,
+        call: &Value,
+        cancel: &CancellationToken,
+        steering: &Steering,
+        work_since: &mut Instant,
+    ) -> Result<ToolResult> {
+        let observation = self
+            .execute(call, cancel, steering)
+            .await
+            .unwrap_or_else(|error| {
+                jobs::Observation::Activity(
+                    None,
+                    ToolResult::message("Tool failed", format!("{error:#}")),
+                )
+            });
+        let result = match observation {
+            jobs::Observation::Activity(code, mut result) => {
+                self.activity(
+                    code,
+                    &mut result,
+                    take_work_time(work_since, Instant::now()),
+                )?;
+                result
+            }
+            jobs::Observation::Recorded(result) => result,
+        };
+        Ok(result)
     }
 
     async fn turn(
@@ -558,6 +618,7 @@ impl Agent {
 
         loop {
             self.apply_effort(commands, deferred);
+            self.collect_jobs()?;
             while !cancel.is_cancelled() {
                 let Some(prompt) = steering.pending().pop_front() else {
                     break;
@@ -565,6 +626,7 @@ impl Agent {
                 prompt_id = self.append_prompt(prompt)?;
                 work_since = Instant::now();
             }
+            self.notify_completed()?;
             let (result, recorded) = self.call_model(cancel, prompt_id, steering).await;
             let Some(result) = result else {
                 self.emit(Event::ClearDraft);
@@ -606,6 +668,7 @@ impl Agent {
             }
             self.emit(Event::ClearDraft);
 
+            self.collect_jobs()?;
             let calls = items.iter().filter(|item| item["type"] == "function_call");
 
             let mut results = Vec::new();
@@ -613,7 +676,9 @@ impl Agent {
                 let id = call["call_id"]
                     .as_str()
                     .context("OpenAI returned a tool call without an ID")?;
-                let (code, result) = self.execute(call, cancel).await;
+                let result = self
+                    .run_tool(call, cancel, steering, &mut work_since)
+                    .await?;
                 let context = input_tokens.map(|input| {
                     context_status(
                         input,
@@ -625,24 +690,6 @@ impl Agent {
                     "call_id": id,
                     "output": result.output(context.as_deref()),
                 }));
-                let snapshot = result
-                    .python_store
-                    .as_deref()
-                    .map(|s| self.chat.session.save_store(s))
-                    .transpose()?;
-                self.record(Entry::Activity {
-                    snapshot,
-                    shell_count: result.shell_count,
-                    summary: result.summary,
-                    actions: result.actions,
-                    detail: result.detail,
-                    work_ms: take_work_time(&mut work_since, Instant::now()),
-                    code,
-                    mcp_calls: result.mcp_calls,
-                })?;
-                if result.python_store.is_some() {
-                    self.chat.python_store = result.python_store;
-                }
             }
             let called_tool = !results.is_empty();
             // Adopt edits made while Python ran before appending this turn's calls and results.
@@ -663,13 +710,12 @@ impl Agent {
         let prompt = format!(
             "The current working directory is {}. The user can see your replies and activity summaries. \
              Python is available for local work. Each Python call starts a fresh process.\n\n\
-             You are responsible for managing your context. You can edit it directly at {}. \
+             You are responsible for managing your context. Edit the JSON file at `transcript` (a Python pathlib.Path) in a foreground call. This private copy is applied only on success if the transcript has not changed. Do not yield while editing. \
              Prune or summarize when tool outputs consume a substantial portion of your context or as \
              context usage approaches 85–90%.\n\n\
              To add an image, call image(path), or add an input_image part with a data URL to a user message's \
              content array in the transcript.",
             self.chat.session.info.cwd.display(),
-            self.chat.context.path().display(),
         );
         let mut prompt = if self.mcp_prompt.is_empty() {
             prompt
@@ -784,62 +830,6 @@ impl Agent {
                 },
             )
             .await
-    }
-
-    async fn execute(
-        &mut self,
-        call: &Value,
-        cancel: &CancellationToken,
-    ) -> (Option<String>, ToolResult) {
-        if call["name"] != "python" {
-            return (
-                None,
-                ToolResult::message("Tool unavailable", "Bare only provides the python tool."),
-            );
-        }
-        let args = match PythonArguments::parse(call) {
-            Ok(args) => args,
-            Err(error) => {
-                return (
-                    None,
-                    ToolResult::message("Invalid Python call", error.to_string()),
-                );
-            }
-        };
-
-        self.emit(Event::Status(Some("Running")));
-        let result = self
-            .python(args.code.clone(), cancel)
-            .await
-            .unwrap_or_else(|error| ToolResult::message("Python failed", format!("{error:#}")));
-        (Some(args.code), result)
-    }
-
-    async fn python(&mut self, code: String, cancel: &CancellationToken) -> Result<ToolResult> {
-        let bridge = self.mcp.configured().then(Bridge::bind).transpose()?;
-        let worker = runner::run(
-            code,
-            &self.chat.session.info.cwd,
-            &self.root,
-            self.chat.context.path(),
-            cancel,
-            bridge.as_ref().map(Bridge::path),
-            self.chat.python_store.as_deref(),
-        );
-        let mut calls = std::collections::BTreeMap::new();
-        let mut result = if let Some(bridge) = &bridge {
-            tokio::select! {
-                result = worker => result?,
-                result = bridge.serve(&mut self.mcp, &mut calls) => {
-                    result?;
-                    anyhow::bail!("MCP bridge stopped")
-                }
-            }
-        } else {
-            worker.await?
-        };
-        result.mcp_calls = calls;
-        Ok(result)
     }
 }
 

@@ -182,6 +182,7 @@ impl Drag {
 
 #[derive(Clone, Copy)]
 enum Overlay {
+    Tasks(usize),
     Help,
     Session,
 }
@@ -247,6 +248,7 @@ pub struct View {
     flash: Option<String>,
     cancel: Option<CancellationToken>,
     steering: Steering,
+    tasks: Vec<agent::BackgroundTask>,
     commands: UnboundedSender<Command>,
     usage: SessionUsage,
     overlay: Option<Overlay>,

@@ -188,12 +188,24 @@ impl View {
         }
     }
 
+    fn finish_task(&mut self, id: u64, summary: &str) {
+        self.tasks.retain(|task| task.id != id);
+        if let Some(super::Overlay::Tasks(index)) = &mut self.overlay {
+            *index = (*index).min(self.tasks.len().saturating_sub(1));
+        }
+        self.flash = Some(format!("#{id} {summary}"));
+    }
+
     pub(super) fn on_agent(
         &mut self,
         event: agent::Event,
         output: &mut impl io::Write,
     ) -> Result<()> {
         match event {
+            agent::Event::Background(task) => self.tasks.push(task),
+            agent::Event::TaskFinished(id, summary) => {
+                self.finish_task(id, &summary);
+            }
             agent::Event::Chats(result) => {
                 self.saved_chats_load = false;
                 if self.resume_argument().is_some() {

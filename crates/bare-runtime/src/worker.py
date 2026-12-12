@@ -26,6 +26,8 @@ IMAGE_SOURCE_LIMIT = int(sys.argv[3])
 IMAGE_STAGING_LIMIT = int(sys.argv[4])
 STORE_VALUE_LIMIT = int(sys.argv[5])
 STORE_TOTAL_LIMIT = int(sys.argv[6])
+yield_marker = b"\x00" + sys.argv[7].encode("ascii")
+transcript = Path(sys.argv[8])
 STORE_HINT = (
     "Use store() for small state such as IDs, cursors, or summaries. "
     "Use image(path) for images. Keep large data in variables within a call "
@@ -60,6 +62,7 @@ store_lock = Lock()
 store_input = artifacts / "store-input.json"
 store_output = artifacts / "store-output.json"
 # Immutable JSON and its cost travel together. Loading always returns a fresh object.
+store_changes = {}
 store_values = {}
 if store_input.exists():
     store_values = {k: _entry(k, v) for k, v in json.loads(store_input.read_bytes()).items()}
@@ -84,7 +87,8 @@ def store(key, value):
                 f"The store is full: keys and values would exceed {STORE_TOTAL_LIMIT:,} "
                 f"UTF-16 code units. Delete keys with store(key, None). {STORE_HINT}"
             )
-        snapshot = ",".join(f"{json.dumps(k)}:{v}" for k, (v, _) in values.items())
+        store_changes[key] = "null" if entry is None else entry[0]
+        snapshot = ",".join(f"{json.dumps(k)}:{v}" for k, v in store_changes.items())
         staged = store_output.with_suffix(".tmp")
         staged.write_text("{" + snapshot + "}", encoding="utf-8")
         staged.replace(store_output)
@@ -335,6 +339,12 @@ class Mcp:
         return reply["result"]
 
 
+def yield_control():
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.write(1, yield_marker)
+
+
 source = sys.stdin.buffer.read()
 sys.argv = ["<bare>"]
 sys.path.insert(0, str(Path.cwd()))
@@ -345,6 +355,8 @@ pending = eval(
     {
         "__name__": "__main__",
         "bash": bash,
+        "yield_control": yield_control,
+        "transcript": transcript,
         "image": image,
         "mcp": Mcp(),
         "store": store,

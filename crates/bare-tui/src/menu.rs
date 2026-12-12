@@ -301,6 +301,7 @@ impl View {
                     .context("The agent stopped")?;
                 self.status = Status::Working(Some("Forking"));
             }
+            Some(Builtin::Tasks) => self.overlay = Some(Overlay::Tasks(0)),
             Some(Builtin::Session) => self.overlay = Some(Overlay::Session),
             Some(Builtin::Help) => self.overlay = Some(Overlay::Help),
             Some(Builtin::Latest) => self.top = None,

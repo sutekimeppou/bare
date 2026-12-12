@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand};
 use uuid::Uuid;
 
 #[derive(Parser)]
-#[command(version, about = "A fullscreen coding agent with one Python tool")]
+#[command(version, about = "A fullscreen coding agent with Python execution")]
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
