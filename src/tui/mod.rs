@@ -341,9 +341,9 @@ impl View {
         }
 
         loop {
-            if reported != Some(self.status) {
+            if reported.as_ref() != Some(&self.status) {
                 self.status.write_to(terminal.backend())?;
-                reported = Some(self.status);
+                reported = Some(self.status.clone());
             }
             tokio::select! {
                 _ = hangup.recv() => return Ok(Exit::Disconnected),
@@ -1224,13 +1224,20 @@ impl View {
                 });
             }
             agent::Event::Finished(outcome) => {
-                self.cancel = None;
+                let was_turn = self.cancel.take().is_some();
                 let next = self.steering.lock().unwrap().pop_front();
                 if let Some(prompt) = next {
                     self.send(prompt)?;
                 } else {
                     self.status = match outcome {
-                        Outcome::Done => Status::Done,
+                        Outcome::Done => match self.history.last() {
+                            Some(Entry::Assistant {
+                                text,
+                                commentary: false,
+                                ..
+                            }) if was_turn => Status::done(text),
+                            _ => Status::Done(None),
+                        },
                         Outcome::Cancelled => Status::Idle,
                         Outcome::Failed => Status::Error,
                     };
@@ -1640,7 +1647,7 @@ impl View {
 
         self.draw_chat(frame.buffer_mut(), links, chat, self.scroll);
         let cursor = self.composer.draw(frame, input, self.overlay.is_none());
-        draw_footer(frame, footer, self.status_line(), self.status);
+        draw_footer(frame, footer, self.status_line(), &self.status);
         if let Some(overlay) = self.overlay {
             self.draw_overlay(frame, links, chat, overlay);
         }
@@ -2759,9 +2766,9 @@ fn open_file_link(cwd: &Path, link: &str) -> Result<()> {
     Ok(())
 }
 
-fn draw_footer(frame: &mut Frame, footer: Rect, details_text: String, status: Status) {
+fn draw_footer(frame: &mut Frame, footer: Rect, details_text: String, status: &Status) {
     let activity = match status {
-        Status::Working(Some(label)) => label,
+        Status::Working(Some(label)) => *label,
         _ => "",
     };
     let activity = Line::from(activity).dim().right_aligned();
