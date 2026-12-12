@@ -73,3 +73,7 @@ clap.workspace = true
 shlex.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
