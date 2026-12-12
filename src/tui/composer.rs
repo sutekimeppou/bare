@@ -223,6 +223,28 @@ impl Composer {
         self.input.screen_cursor().col >= usize::from(width)
     }
 
+    fn color_markers(&self, buffer: &mut Buffer, area: Rect) {
+        if self.images.is_empty() {
+            return;
+        }
+        let (top, left) = self.input.scroll_offset();
+        for y in area.y..area.bottom() {
+            let row = usize::from(top) + usize::from(y - area.y);
+            let DataCursor(line, _) = self.input.screen_to_data(row, 0);
+            let markers: Vec<_> = self.markers_on(line).collect();
+            if markers.is_empty() {
+                continue;
+            }
+            for x in area.x..area.right() {
+                let col = usize::from(left) + usize::from(x - area.x);
+                let DataCursor(_, column) = self.input.screen_to_data(row, col);
+                if markers.iter().any(|range| range.contains(&column)) {
+                    buffer[(x, y)].set_fg(Color::Green);
+                }
+            }
+        }
+    }
+
     pub fn draw(&self, frame: &mut Frame, area: Rect, focused: bool) -> Option<Position> {
         if area.is_empty() {
             return None;
@@ -238,6 +260,7 @@ impl Composer {
         };
         if !text_area.is_empty() {
             frame.render_widget(&self.input, text_area);
+            self.color_markers(frame.buffer_mut(), text_area);
         }
 
         let cursor = self.input.screen_cursor();
