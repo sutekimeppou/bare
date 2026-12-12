@@ -228,6 +228,7 @@ impl Agent {
         &mut self,
         cancel: &CancellationToken,
         prompt_id: Uuid,
+        steering: &Steering,
     ) -> (Option<Result<Response>>, bool) {
         self.emit(Event::Status(Some("Waiting")));
         let timestamp = timestamp_ms();
@@ -236,11 +237,13 @@ impl Agent {
         let result = tokio::select! {
             biased;
             () = cancel.cancelled() => None,
+            () = steering.ready() => None,
             result = self.request(&mut first_token) => Some(result),
         };
         let (status, response) = match &result {
             Some(Ok(response)) => ("completed", Some(response)),
             Some(Err(_)) => ("failed", None),
+            None if !cancel.is_cancelled() => ("steered", None),
             None => ("cancelled", None),
         };
         let recorded = self.metric(&json!({
@@ -555,9 +558,19 @@ impl Agent {
 
         loop {
             self.apply_effort(commands, deferred);
-            let (result, recorded) = self.call_model(cancel, prompt_id).await;
+            while !cancel.is_cancelled() {
+                let Some(prompt) = steering.pending().pop_front() else {
+                    break;
+                };
+                prompt_id = self.append_prompt(prompt)?;
+                work_since = Instant::now();
+            }
+            let (result, recorded) = self.call_model(cancel, prompt_id, steering).await;
             let Some(result) = result else {
                 self.emit(Event::ClearDraft);
+                if !cancel.is_cancelled() {
+                    continue;
+                }
                 self.record(Entry::Notice {
                     text: "Stopped the response.".to_owned(),
                 })?;
@@ -642,16 +655,6 @@ impl Agent {
             }
             if !called_tool {
                 return Ok(Outcome::Done);
-            }
-
-            // The assistant's tool call and result must precede the steering message.
-            let next = steering
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop_front();
-            if let Some(prompt) = next {
-                prompt_id = self.append_prompt(prompt)?;
-                work_since = Instant::now();
             }
         }
     }

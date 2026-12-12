@@ -331,10 +331,7 @@ impl View {
         let area = frame.area();
         let input_height = self.composer.height(area.width);
         let separator = u16::from(area.height >= input_height + 3);
-        let pending = self
-            .steering
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = self.steering.pending();
         // Without a steer, the separator is a trailing transcript row. It
         // scrolls out with the latest messages without resizing the region.
         let gap = if pending.is_empty() { 0 } else { separator };

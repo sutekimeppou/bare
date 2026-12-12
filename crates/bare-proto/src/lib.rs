@@ -352,7 +352,30 @@ impl SessionUsage {
     }
 }
 
-pub type Steering = Arc<Mutex<VecDeque<Prompt>>>;
+#[derive(Clone, Default)]
+pub struct Steering {
+    queue: Arc<Mutex<VecDeque<Prompt>>>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl Steering {
+    pub fn pending(&self) -> std::sync::MutexGuard<'_, VecDeque<Prompt>> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn push(&self, prompt: Prompt) {
+        self.pending().push_back(prompt);
+        self.wake.notify_one();
+    }
+
+    pub async fn ready(&self) {
+        while self.pending().is_empty() {
+            self.wake.notified().await;
+        }
+    }
+}
 
 pub enum Command<C> {
     ListChats,

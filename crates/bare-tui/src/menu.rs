@@ -305,10 +305,7 @@ impl View {
             Some(Builtin::Help) => self.overlay = Some(Overlay::Help),
             Some(Builtin::Latest) => self.top = None,
             _ if self.status.is_working() => {
-                self.steering
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push_back(prompt);
+                self.steering.push(prompt);
             }
             _ => self.send(prompt)?,
         }

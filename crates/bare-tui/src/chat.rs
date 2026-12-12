@@ -116,11 +116,7 @@ impl View {
             self.relayout_trailing_work();
         }
         let was_turn = self.cancel.take().is_some();
-        let next = self
-            .steering
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front();
+        let next = self.steering.pending().pop_front();
         if let Some(prompt) = next {
             self.send(prompt)?;
         } else {
