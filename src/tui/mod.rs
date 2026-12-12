@@ -1805,17 +1805,16 @@ impl View {
                 });
             let work_start = trailing.map_or(self.history.len(), |block| block.entry);
             let toggle = ToolToggle::Work(work_start);
-            if !self.is_work_open(work_start, true) {
-                if trailing.is_none() {
-                    let first = self.timeline.rows.len();
-                    tool_label(&mut self.timeline, "Commentary", toggle);
-                    apply_rail(&mut self.timeline.rows[first..], width, Rail::Padding, None);
-                }
+            let open = self.is_work_open(work_start, true);
+            if trailing.is_none() {
+                work_header(&mut self.timeline, &[], width, toggle, open);
+            }
+            if !open {
                 return;
             }
 
             let first = self.timeline.rows.len();
-            let inner_width = rail_content_width(width);
+            let inner_width = branch_content_width(width);
             if trailing.is_some() {
                 self.timeline.gap();
             }
@@ -1831,15 +1830,16 @@ impl View {
                 &clean(&self.draft[start..]),
                 inner_width,
             );
-            for row in &mut self.timeline.rows[first..] {
+            for row in &mut self.timeline.rows[commentary_first..] {
                 row.tool_toggle = Some((0..inner_width, toggle));
             }
             apply_rail(
-                &mut self.timeline.rows[first..],
+                &mut self.timeline.rows[first..commentary_first],
                 width,
                 Rail::Straight,
                 Some(toggle),
             );
+            work_branch(&mut self.timeline.rows[commentary_first..], width, toggle);
             close_rail(&mut self.timeline.rows[commentary_first..], width);
             return;
         }
@@ -1961,21 +1961,12 @@ impl View {
         }
 
         let work_toggle = ToolToggle::Work(start);
+        work_header(document, &history[start..end], width, work_toggle, open);
         if !open {
-            let entries = &history[start..end];
-            let first = document.rows.len();
-            summary_label(
-                document,
-                &work_summary(entries),
-                entries,
-                rail_content_width(width),
-                work_toggle,
-            );
-            apply_rail(&mut document.rows[first..], width, Rail::Padding, None);
             return;
         }
 
-        let inner_width = rail_content_width(width);
+        let inner_width = branch_content_width(width);
         let first = document.rows.len();
         let mut index = start;
         let mut endpoint = None;
@@ -2002,12 +1993,7 @@ impl View {
                         Rail::Straight,
                         Some(work_toggle),
                     );
-                    apply_rail(
-                        &mut document.rows[segment..],
-                        width,
-                        Rail::Branch,
-                        Some(work_toggle),
-                    );
+                    work_branch(&mut document.rows[segment..], width, work_toggle);
                     if segment < document.rows.len() {
                         endpoint = Some(segment);
                     }
@@ -2027,22 +2013,12 @@ impl View {
                     &history[stretch_start..index],
                     false,
                 );
-                apply_rail(
-                    &mut document.rows[segment..],
-                    width,
-                    Rail::Straight,
-                    Some(work_toggle),
-                );
+                work_branch(&mut document.rows[segment..], width, work_toggle);
                 endpoint = (!expanded).then_some(segment);
             } else if let Entry::Notice { text } = &history[index] {
                 let segment = document.rows.len();
                 document.ui(&clean(text).replace('\n', " "), Style::default().dim());
-                apply_rail(
-                    &mut document.rows[segment..],
-                    width,
-                    Rail::Straight,
-                    Some(work_toggle),
-                );
+                work_branch(&mut document.rows[segment..], width, work_toggle);
                 endpoint = Some(segment);
                 index += 1;
             } else {
@@ -2402,6 +2378,39 @@ fn commentary_count(history: &[Entry], start: usize, end: usize) -> usize {
                 && matches!(&history[index], Entry::Assistant { text, .. } if !clean(text).trim().is_empty())
         })
         .count()
+}
+
+fn work_header(
+    document: &mut Timeline,
+    entries: &[Entry],
+    width: usize,
+    toggle: ToolToggle,
+    open: bool,
+) {
+    let first = document.rows.len();
+    summary_label(
+        document,
+        &work_summary(entries),
+        entries,
+        rail_content_width(width),
+        toggle,
+    );
+    let rail = if open { Rail::Start } else { Rail::Padding };
+    apply_rail(
+        &mut document.rows[first..],
+        width,
+        rail,
+        open.then_some(toggle),
+    );
+}
+
+fn branch_content_width(width: usize) -> usize {
+    rail_content_width(rail_content_width(width))
+}
+
+fn work_branch(rows: &mut [Row], width: usize, toggle: ToolToggle) {
+    apply_rail(rows, rail_content_width(width), Rail::Dash, None);
+    apply_rail(rows, width, Rail::Branch, Some(toggle));
 }
 
 fn work_summary(entries: &[Entry]) -> String {
