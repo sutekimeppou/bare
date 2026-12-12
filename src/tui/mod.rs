@@ -1403,55 +1403,9 @@ impl View {
                     && (pressed_row, pressed_column) == (row, column)
                     && self.timeline.tool_toggle(row, column) == Some(toggle)
                 {
-                    match toggle {
-                        ToolToggle::Work(work_start) => {
-                            if work_start == self.history.len() {
-                                if !self.collapsed_work.remove(&work_start) {
-                                    self.collapsed_work.insert(work_start);
-                                }
-                                self.dirty_draft = true;
-                            } else {
-                                let end = work_block_end(&self.history, work_start);
-                                if self.work_is_unsettled(end) {
-                                    if !self.collapsed_work.remove(&work_start) {
-                                        self.collapsed_work.insert(work_start);
-                                        self.expanded_tools.remove(&ToolToggle::Work(work_start));
-                                    }
-                                } else if !self.expanded_tools.remove(&ToolToggle::Work(work_start))
-                                {
-                                    self.expanded_tools.insert(ToolToggle::Work(work_start));
-                                }
-                            }
-                        }
-                        ToolToggle::Group(index)
-                        | ToolToggle::Input(index)
-                        | ToolToggle::Output(index) => {
-                            let opened = if self.expanded_tools.remove(&toggle) {
-                                false
-                            } else {
-                                self.expanded_tools.insert(toggle);
-                                true
-                            };
-                            if opened
-                                && let Some(block) = self.work_block_containing(index)
-                                && self
-                                    .work_is_unsettled(work_block_end(&self.history, block.entry))
-                            {
-                                self.expanded_tools.insert(ToolToggle::Work(block.entry));
-                            }
-                        }
-                    }
+                    self.toggle_tool(toggle);
                     self.drag = None;
                     self.top = Some(smooth_scroll.hold_position().unwrap_or(self.scroll));
-                    let index = match toggle {
-                        ToolToggle::Work(index)
-                        | ToolToggle::Group(index)
-                        | ToolToggle::Input(index)
-                        | ToolToggle::Output(index) => index,
-                    };
-                    if let Some(block) = self.work_block_containing(index) {
-                        self.queue_relayout(block);
-                    }
                 } else if selecting && self.drag.as_ref().is_some_and(|drag| drag.moved) {
                     self.copy_selection();
                 } else if selecting
@@ -1803,11 +1757,43 @@ impl View {
         }
     }
 
-    fn work_message_count(&self, start: usize, end: usize) -> usize {
-        let live_commentary = end == self.history.len()
+    fn toggle_tool(&mut self, toggle: ToolToggle) {
+        let (ToolToggle::Work(index)
+        | ToolToggle::Group(index)
+        | ToolToggle::Input(index)
+        | ToolToggle::Output(index)) = toggle;
+        let block = self.work_block_containing(index);
+        let start = block.map_or(index, |block| block.entry);
+        let live = self.work_is_unsettled(work_block_end(&self.history, start));
+        // Live commentary is open by default. Inspecting a call pins it open after completion.
+        if live && matches!(toggle, ToolToggle::Work(_)) {
+            if !self.collapsed_work.remove(&start) {
+                self.collapsed_work.insert(start);
+                self.expanded_tools.remove(&toggle);
+            }
+        } else if !self.expanded_tools.remove(&toggle) {
+            self.expanded_tools.insert(toggle);
+            if live {
+                self.expanded_tools.insert(ToolToggle::Work(start));
+            }
+        }
+        if let Some(block) = block {
+            self.queue_relayout(block);
+        } else {
+            self.dirty_draft = true;
+        }
+    }
+
+    fn live_commentary(&self, end: usize) -> bool {
+        end == self.history.len()
             && self.draft_phase == Some(MessagePhase::Commentary)
-            && !self.draft.is_empty();
-        commentary_count(&self.history, start, end) + usize::from(live_commentary)
+            && !self.draft.is_empty()
+    }
+
+    fn has_commentary(&self, start: usize, end: usize) -> bool {
+        self.live_commentary(end) || self.history[start..end].iter().any(|entry| {
+            matches!(entry, Entry::Assistant { text, .. } if !clean(text).trim().is_empty())
+        })
     }
 
     fn relayout_trailing_work(&mut self) {
@@ -1830,7 +1816,7 @@ impl View {
         if !self.work_is_unsettled(end) {
             return;
         }
-        if self.work_message_count(block.entry, end) > 0 && self.is_work_open(block.entry, true) {
+        if self.has_commentary(block.entry, end) && self.is_work_open(block.entry, true) {
             let block_end_row = if self.draft_phase == Some(MessagePhase::Commentary) {
                 self.timeline.rows.len()
             } else {
@@ -1878,44 +1864,18 @@ impl View {
                 return;
             }
 
-            let first = self.timeline.rows.len();
-            let inner_width = branch_content_width(width);
-            if trailing.is_some() {
-                self.timeline.gap();
-            }
-            let commentary_first = self.timeline.rows.len();
-            if start != 0 {
-                self.timeline.ui(
-                    "… Showing the latest part of the streaming reply",
-                    Style::default().dim(),
-                );
-            }
-            markdown::render(
+            let segment = draw_commentary(
                 &mut self.timeline,
-                &clean(&self.draft[start..]),
-                inner_width,
-            );
-            for row in &mut self.timeline.rows[commentary_first..] {
-                row.tool_toggle = Some((0..inner_width, toggle));
-            }
-            apply_rail(
-                &mut self.timeline.rows[first..commentary_first],
                 width,
-                Rail::Straight,
-                Some(toggle),
+                toggle,
+                &self.draft[start..],
+                trailing.is_some(),
+                start != 0,
             );
-            work_branch(&mut self.timeline.rows[commentary_first..], width, toggle);
-            close_rail(&mut self.timeline.rows[commentary_first..], width);
-            return;
+            close_rail(&mut self.timeline.rows[segment..], width);
+        } else {
+            render_reply(&mut self.timeline, &self.draft[start..], width, start != 0);
         }
-
-        if start != 0 {
-            self.timeline.ui(
-                "… Showing the latest part of the streaming reply",
-                Style::default().dim(),
-            );
-        }
-        markdown::render(&mut self.timeline, &clean(&self.draft[start..]), width);
     }
 
     fn update_chat(&mut self, width: usize) -> usize {
@@ -1944,14 +1904,6 @@ impl View {
                 self.work_blocks
                     .push(ChatPosition::at_end(index, &self.timeline));
                 let end = work_block_end(&self.history, index);
-                let messages = self.work_message_count(index, end);
-                let unsettled = self.work_is_unsettled(end);
-                let open = self.is_work_open(index, unsettled);
-                let live_commentary = end == self.history.len()
-                    && self.draft_phase == Some(MessagePhase::Commentary)
-                    && !self.draft.is_empty()
-                    && open;
-
                 let seconds = if self.work_started.is_some() && end == self.history.len() {
                     self.work_seconds
                 } else {
@@ -1965,18 +1917,7 @@ impl View {
                     };
                     work_ms(&self.history[index..end]).saturating_add(remaining) / 1000
                 };
-                Self::draw_work_block(
-                    &self.expanded_tools,
-                    &mut self.timeline,
-                    width,
-                    index,
-                    &self.history,
-                    end,
-                    messages,
-                    open,
-                    live_commentary,
-                    seconds,
-                );
+                self.draw_work_block(width, index, end, seconds);
                 index = end;
                 continue;
             }
@@ -2015,37 +1956,18 @@ impl View {
         changed_from
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_work_block(
-        expanded_tools: &HashSet<ToolToggle>,
-        document: &mut Timeline,
-        width: usize,
-        start: usize,
-        history: &[Entry],
-        end: usize,
-        messages: usize,
-        open: bool,
-        continues: bool,
-        seconds: u64,
-    ) {
-        if messages == 0 {
-            Self::draw_tool_stretch(
-                expanded_tools,
-                document,
-                width,
-                start,
-                &history[start..end],
-                Some(seconds),
-            );
+    fn draw_work_block(&mut self, width: usize, start: usize, end: usize, seconds: u64) {
+        if !self.has_commentary(start, end) {
+            self.draw_tool_stretch(width, start..end, Some(seconds));
             return;
         }
-
-        let work_toggle = ToolToggle::Work(start);
+        let toggle = ToolToggle::Work(start);
+        let open = self.is_work_open(start, self.work_is_unsettled(end));
         work_header(
-            document,
-            &history[start..end],
+            &mut self.timeline,
+            &self.history[start..end],
             width,
-            work_toggle,
+            toggle,
             open,
             seconds,
         );
@@ -2053,79 +1975,62 @@ impl View {
             return;
         }
 
-        let inner_width = branch_content_width(width);
-        let first = document.rows.len();
+        let first = self.timeline.rows.len();
         let mut index = start;
         let mut endpoint = None;
         while index < end {
-            if is_commentary(history, index) {
-                let Entry::Assistant { text, .. } = &history[index] else {
-                    unreachable!()
-                };
-                let text = clean(text);
-                if !text.trim().is_empty() {
-                    let gap = document.rows.len();
-                    if gap > first {
-                        document.gap();
+            let segment = self.timeline.rows.len();
+            match &self.history[index] {
+                Entry::Assistant { text, .. } => {
+                    if !clean(text).trim().is_empty() {
+                        endpoint = Some(draw_commentary(
+                            &mut self.timeline,
+                            width,
+                            toggle,
+                            text,
+                            segment > first,
+                            false,
+                        ));
                     }
-                    let segment = document.rows.len();
-
-                    markdown::render(document, &text, inner_width);
-                    for row in &mut document.rows[segment..] {
-                        row.tool_toggle = Some((0..inner_width, work_toggle));
-                    }
-                    apply_rail(
-                        &mut document.rows[gap..segment],
-                        width,
-                        Rail::Straight,
-                        Some(work_toggle),
-                    );
-                    work_branch(&mut document.rows[segment..], width, work_toggle);
-                    if segment < document.rows.len() {
-                        endpoint = Some(segment);
-                    }
-                }
-                index += 1;
-            } else if is_grouped_activity(&history[index]) {
-                let stretch_start = index;
-                while index < end && is_grouped_activity(&history[index]) {
                     index += 1;
                 }
-                let segment = document.rows.len();
-                let expanded = Self::draw_tool_stretch(
-                    expanded_tools,
-                    document,
-                    inner_width,
-                    stretch_start,
-                    &history[stretch_start..index],
-                    None,
-                );
-                work_branch(&mut document.rows[segment..], width, work_toggle);
-                endpoint = (!expanded).then_some(segment);
-            } else if let Entry::Notice { text } = &history[index] {
-                let segment = document.rows.len();
-                document.ui(&clean(text).replace('\n', " "), Style::default().dim());
-                work_branch(&mut document.rows[segment..], width, work_toggle);
-                endpoint = Some(segment);
-                index += 1;
-            } else {
-                index += 1;
+                entry if is_grouped_activity(entry) => {
+                    let from = index;
+                    while index < end && is_grouped_activity(&self.history[index]) {
+                        index += 1;
+                    }
+                    let expanded =
+                        self.draw_tool_stretch(branch_content_width(width), from..index, None);
+                    work_branch(&mut self.timeline.rows[segment..], width, toggle);
+                    endpoint = (!expanded).then_some(segment);
+                }
+                Entry::Notice { text } => {
+                    self.timeline
+                        .ui(&clean(text).replace('\n', " "), Style::default().dim());
+                    work_branch(&mut self.timeline.rows[segment..], width, toggle);
+                    endpoint = Some(segment);
+                    index += 1;
+                }
+                _ => unreachable!("work block cannot contain prompts or rewinds"),
             }
         }
-
-        if !continues && let Some(endpoint) = endpoint {
-            close_rail(&mut document.rows[endpoint..], width);
+        if !self.live_commentary(end)
+            && let Some(endpoint) = endpoint
+        {
+            close_rail(&mut self.timeline.rows[endpoint..], width);
         }
     }
 
     fn draw_tool_stretch(
-        expanded_tools: &HashSet<ToolToggle>,
-        document: &mut Timeline,
+        &mut self,
         width: usize,
-        start: usize,
-        entries: &[Entry],
+        range: Range<usize>,
         top_level_seconds: Option<u64>,
     ) -> bool {
+        let document = &mut self.timeline;
+        let expanded_tools = &self.expanded_tools;
+        let start = range.start;
+        let entries = &self.history[range];
         let top_level = top_level_seconds.is_some();
         let group = ToolToggle::Group(start);
         let details = entries.iter().enumerate().filter(|(_, entry)| {
@@ -2141,7 +2046,7 @@ impl View {
         };
         summary_label(
             document,
-            &activity_summary(entries),
+            entries,
             top_level_seconds.unwrap_or_else(|| work_ms(entries) / 1000),
             summary_width,
             group,
@@ -2416,12 +2321,7 @@ fn is_mid_turn_notice(text: &str) -> bool {
 }
 
 fn is_work_start(history: &[Entry], index: usize) -> bool {
-    match &history[index] {
-        Entry::Activity { .. } => true,
-        Entry::Assistant { .. } => is_commentary(history, index),
-        Entry::Notice { text } => transcript_edit(text).is_some(),
-        _ => false,
-    }
+    is_grouped_activity(&history[index]) || is_commentary(history, index)
 }
 
 fn work_block_end(history: &[Entry], start: usize) -> usize {
@@ -2440,13 +2340,42 @@ fn work_block_end(history: &[Entry], start: usize) -> usize {
     end
 }
 
-fn commentary_count(history: &[Entry], start: usize, end: usize) -> usize {
-    (start..end)
-        .filter(|&index| {
-            is_commentary(history, index)
-                && matches!(&history[index], Entry::Assistant { text, .. } if !clean(text).trim().is_empty())
-        })
-        .count()
+fn render_reply(document: &mut Timeline, text: &str, width: usize, clipped: bool) {
+    if clipped {
+        document.ui(
+            "… Showing the latest part of the streaming reply",
+            Style::default().dim(),
+        );
+    }
+    markdown::render(document, &clean(text), width);
+}
+
+fn draw_commentary(
+    document: &mut Timeline,
+    width: usize,
+    toggle: ToolToggle,
+    text: &str,
+    gap: bool,
+    clipped: bool,
+) -> usize {
+    let first = document.rows.len();
+    if gap {
+        document.gap();
+    }
+    let segment = document.rows.len();
+    let inner_width = branch_content_width(width);
+    render_reply(document, text, inner_width, clipped);
+    for row in &mut document.rows[segment..] {
+        row.tool_toggle = Some((0..inner_width, toggle));
+    }
+    apply_rail(
+        &mut document.rows[first..segment],
+        width,
+        Rail::Straight,
+        Some(toggle),
+    );
+    work_branch(&mut document.rows[segment..], width, toggle);
+    segment
 }
 
 fn work_header(
@@ -2460,7 +2389,7 @@ fn work_header(
     let first = document.rows.len();
     summary_label(
         document,
-        &work_summary(entries),
+        entries,
         seconds,
         rail_content_width(width),
         toggle,
@@ -2481,15 +2410,6 @@ fn branch_content_width(width: usize) -> usize {
 fn work_branch(rows: &mut [Row], width: usize, toggle: ToolToggle) {
     apply_rail(rows, rail_content_width(width), Rail::Dash, None);
     apply_rail(rows, width, Rail::Branch, Some(toggle));
-}
-
-fn work_summary(entries: &[Entry]) -> String {
-    let summary = activity_summary(entries);
-    if summary.is_empty() {
-        "Commentary".into()
-    } else {
-        summary
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -2559,10 +2479,11 @@ fn close_rail(rows: &mut [Row], width: usize) {
     }
 }
 
-fn activity_summary(entries: &[Entry]) -> String {
+fn activity_summary(entries: &[Entry], width: usize) -> String {
     #[derive(PartialEq)]
     enum Item<'a> {
-        Files(&'static str),
+        Read,
+        Edited,
         Frequency(&'static str),
         Outcome(&'static str),
         Ran(&'static str),
@@ -2602,8 +2523,8 @@ fn activity_summary(entries: &[Entry]) -> String {
         };
         for action in actions {
             match action {
-                Action::Read(id) => add(Item::Files("read"), u64::from(reads.insert(id))),
-                Action::Edit(id) => add(Item::Files("edited"), u64::from(edits.insert(id))),
+                Action::Read(id) => add(Item::Read, u64::from(reads.insert(id))),
+                Action::Edit(id) => add(Item::Edited, u64::from(edits.insert(id))),
                 Action::Search => add(Item::Frequency("searched"), 1),
                 Action::GitInspect => inspected_git = true,
                 Action::Git => add(Item::Ran("Git command"), 1),
@@ -2640,8 +2561,9 @@ fn activity_summary(entries: &[Entry]) -> String {
     let mut previous_ran = false;
     for (item, count) in items {
         let suffix = if count == 1 { "" } else { "s" };
-        let mut part = match item {
-            Item::Files(verb) => format!("{verb} {count} file{suffix}"),
+        let part = match item {
+            Item::Read => format!("read {count} file{suffix}"),
+            Item::Edited => format!("edited {count} file{suffix}"),
             Item::Frequency(verb) if count == 1 => format!("{verb} once"),
             Item::Outcome(verb) if count == 1 => verb.to_owned(),
             Item::Frequency(verb) | Item::Outcome(verb) => format!("{verb} {count} times"),
@@ -2662,16 +2584,52 @@ fn activity_summary(entries: &[Entry]) -> String {
                 }
             }
         };
-        if parts.is_empty() && !matches!(item, Item::Other(_)) {
-            part[..1].make_ascii_uppercase();
-        }
         previous_ran = matches!(item, Item::Ran(_));
-        parts.push(part);
+        let priority = match item {
+            Item::Ran(_) => 0,
+            Item::Read | Item::Frequency(_) | Item::Server(_) => 1,
+            Item::Edited => 2,
+            Item::Outcome(_) | Item::Other(_) => 3,
+        };
+        parts.push((priority, part));
     }
-    if inspected_git && parts.is_empty() {
-        return "Checked Git".into();
+    if parts.is_empty() {
+        return if inspected_git {
+            "Checked Git"
+        } else {
+            "Commentary"
+        }
+        .into();
     }
-    parts.join(", ")
+
+    // Drop whole counts, not the outcome at the end. Keep the remaining items in order.
+    let mut size = parts
+        .iter()
+        .map(|(_, text)| text.width() + 2)
+        .sum::<usize>()
+        - 2;
+    let clipped = size > width;
+    while parts.len() > 1 && size > width {
+        let (index, _) = parts
+            .iter()
+            .enumerate()
+            .rev()
+            .min_by_key(|(_, (priority, _))| priority)
+            .unwrap();
+        size -= parts.remove(index).1.width() + 2;
+    }
+    let mut label = parts
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Some(first) = label.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    if clipped && size < width {
+        label.push('…');
+    }
+    label
 }
 
 fn work_ms(entries: &[Entry]) -> u64 {
@@ -2685,7 +2643,7 @@ fn work_ms(entries: &[Entry]) -> u64 {
 
 fn summary_label(
     document: &mut Timeline,
-    label: &str,
+    entries: &[Entry],
     seconds: u64,
     width: usize,
     toggle: ToolToggle,
@@ -2702,27 +2660,24 @@ fn summary_label(
     .join(" ");
 
     let reserved = duration.len() + 2;
-    if duration.is_empty() || width < reserved + 2 {
-        tool_label(document, label, toggle);
-        return;
-    }
-
-    let available = width - reserved;
-    let label = if label.width() > available {
+    let timed = !duration.is_empty() && width >= reserved + 2;
+    let available = if timed { width - reserved } else { width };
+    let mut label = activity_summary(entries, available);
+    if label.width() > available {
         let mut columns = 0;
-        let mut end = 0;
         for (offset, grapheme) in label.grapheme_indices(true) {
             columns += grapheme.width();
             if columns >= available {
+                label.truncate(offset);
+                label.push('…');
                 break;
             }
-            end = offset + grapheme.len();
         }
-        Cow::Owned(format!("{}…", label[..end].trim_end()))
-    } else {
-        Cow::Borrowed(label)
-    };
-
+    }
+    if !timed {
+        tool_label(document, &label, toggle);
+        return;
+    }
     let padding = " ".repeat(width - label.width() - duration.len());
     let dim = Style::default().dim();
     let mut row = Row::new(vec![
