@@ -7,6 +7,39 @@ use unicode_width::UnicodeWidthStr as _;
 use super::highlight::Highlighter;
 use super::timeline::{Link, Row, Run, Span, Timeline, decoration};
 
+fn parse(text: &str) -> Parser<'_> {
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    Parser::new_ext(text, options)
+}
+
+pub fn preview(text: &str) -> String {
+    let mut prose = String::new();
+    let mut fallback = String::new();
+    let mut out = &mut prose;
+    for event in parse(text) {
+        match event {
+            Event::Start(Tag::Table(_) | Tag::CodeBlock(_)) => out = &mut fallback,
+            Event::End(TagEnd::Table | TagEnd::CodeBlock) => {
+                out.push(' ');
+                out = &mut prose;
+            }
+            Event::Text(text) | Event::Code(text) => out.push_str(&text),
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableCell,
+            ) => out.push(' '),
+            _ => {}
+        }
+    }
+    if prose.trim().is_empty() {
+        fallback
+    } else {
+        prose
+    }
+}
+
 pub fn render(document: &mut Timeline, text: &str, columns: usize) {
     let start = document.rows.len();
     let mut renderer = Renderer {
@@ -20,9 +53,7 @@ pub fn render(document: &mut Timeline, text: &str, columns: usize) {
         lists: Vec::new(),
         code: None,
     };
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for event in TextMergeStream::new(Parser::new_ext(text, options)) {
+    for event in TextMergeStream::new(parse(text)) {
         renderer.event(event);
     }
     renderer.flush();

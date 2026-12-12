@@ -14,7 +14,10 @@ pub enum Status {
 
 impl Status {
     pub fn done(response: &str) -> Self {
-        let text = response.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = super::markdown::preview(response)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         let preview = text.graphemes(true).take(200).collect::<String>();
         Self::Done((!preview.is_empty()).then_some(preview))
     }
