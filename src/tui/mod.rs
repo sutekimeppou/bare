@@ -666,18 +666,16 @@ impl View {
     fn resume_matches(&self, argument: &str) -> Vec<Completion> {
         let exact = Uuid::parse_str(argument).ok();
         let argument = argument.to_lowercase();
-        let chats = self
-            .saved_chats
+        let saved = self.saved_chats.as_deref().unwrap_or_default();
+        let show_parent = argument.is_empty()
+            && saved
+                .iter()
+                .any(|chat| chat.info.forked_from == Some(self.info.id));
+        let chats = saved
             .iter()
-            .flatten()
+            .filter(|chat| chat.info.id != self.info.id || show_parent)
             .filter(|chat| {
-                chat.info.id != self.info.id
-                    || (argument.is_empty()
-                        && self
-                            .saved_chats
-                            .iter()
-                            .flatten()
-                            .any(|other| other.info.forked_from == Some(self.info.id)))
+                !argument.is_empty() || chat.journal_bytes > 0 || chat.info.id == self.info.id
             })
             .filter_map(|chat| {
                 let id = chat.info.id.to_string();
