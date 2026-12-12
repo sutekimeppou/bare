@@ -57,6 +57,30 @@ struct Connection {
     tools: Option<(Instant, Arc<[Tool]>)>,
 }
 
+enum Link {
+    Starting(AbortOnDropHandle<Result<Connection>>),
+    Ready(Connection),
+}
+
+impl Link {
+    async fn close(self) {
+        let mut connection = match self {
+            Self::Ready(connection) => connection,
+            Self::Starting(task) => {
+                task.abort();
+                let Ok(Ok(connection)) = task.await else {
+                    return;
+                };
+                connection
+            }
+        };
+        let _ = connection
+            .service
+            .close_with_timeout(Duration::from_secs(2))
+            .await;
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Action {
     Reconnect,
@@ -109,8 +133,7 @@ pub struct Mcp {
     cwd: PathBuf,
     servers: BTreeMap<String, McpServer>,
     states: BTreeMap<String, watch::Sender<Option<PeerState>>>,
-    connections: HashMap<String, Connection>,
-    connecting: HashMap<String, AbortOnDropHandle<Result<Connection>>>,
+    links: HashMap<String, Link>,
     http: reqwest::Client,
 }
 
@@ -134,8 +157,7 @@ impl Mcp {
                 })
                 .collect(),
             servers,
-            connections: HashMap::new(),
-            connecting: HashMap::new(),
+            links: HashMap::new(),
             http,
         })
     }
@@ -231,11 +253,12 @@ impl Mcp {
     }
 
     fn server_summary(&self, name: &str, server: &McpServer) -> Option<String> {
-        let peer_info = self
-            .connections
-            .get(name)
-            .filter(|connection| !connection.service.is_closed())
-            .and_then(|connection| connection.service.peer().peer_info());
+        let peer_info = self.states[name]
+            .borrow()
+            .as_ref()
+            .and_then(|state| state.as_ref().ok())
+            .filter(|peer| !peer.is_transport_closed())
+            .and_then(Peer::peer_info);
         let description = server
             .description
             .as_deref()
@@ -316,17 +339,8 @@ impl Mcp {
             Action::Enable => server.enabled = Some(true),
             Action::Disable => server.enabled = Some(false),
         }
-        if let Some(task) = self.connecting.remove(name) {
-            task.abort();
-            if let Ok(Ok(connection)) = task.await {
-                self.connections.insert(name.to_owned(), connection);
-            }
-        }
-        if let Some(mut connection) = self.connections.remove(name) {
-            let _ = connection
-                .service
-                .close_with_timeout(Duration::from_secs(2))
-                .await;
+        if let Some(link) = self.links.remove(name) {
+            link.close().await;
         }
         if matches!(action, Action::Disable) {
             self.states[name].send_replace(Some(Err("disabled")));
@@ -347,7 +361,7 @@ impl Mcp {
     }
 
     fn start_connection(&mut self, name: &str) -> Result<()> {
-        if self.connecting.contains_key(name) || self.connections.contains_key(name) {
+        if self.links.contains_key(name) {
             return Ok(());
         }
 
@@ -376,28 +390,9 @@ impl Mcp {
                 result
             }
         });
-        self.connecting.insert(name, AbortOnDropHandle::new(task));
+        self.links
+            .insert(name, Link::Starting(AbortOnDropHandle::new(task)));
         Ok(())
-    }
-
-    async fn finish_connection(&mut self, name: &str) -> Result<()> {
-        // Keep the handle in the map while waiting so cancellation doesn't detach the task.
-        let result = self.connecting.get_mut(name).unwrap().await;
-        self.connecting.remove(name);
-        self.connections.insert(name.to_owned(), result??);
-        Ok(())
-    }
-
-    pub async fn collect_connections(&mut self) {
-        let ready: Vec<_> = self
-            .connecting
-            .iter()
-            .filter(|(_, task)| task.is_finished())
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in ready {
-            let _ = self.finish_connection(&name).await;
-        }
     }
 
     async fn tools(&mut self, name: &str) -> Result<Arc<[Tool]>> {
@@ -425,16 +420,32 @@ impl Mcp {
     }
 
     async fn connection(&mut self, name: &str) -> Result<&mut Connection> {
-        if !self
-            .connections
-            .get(name)
-            .is_some_and(|connection| !connection.service.is_closed())
-        {
-            self.connections.remove(name);
-            self.start_connection(name)?;
-            self.finish_connection(name).await?;
+        // A background connection may have failed or closed before its first use.
+        if let Some(link) = self.links.get(name) {
+            let stale = match link {
+                Link::Ready(c) => c.service.is_closed(),
+                Link::Starting(task) => {
+                    task.is_finished()
+                        && !matches!(
+                            &*self.states[name].borrow(), Some(Ok(peer)) if !peer.is_transport_closed()
+                        )
+                }
+            };
+            if stale {
+                self.links.remove(name);
+            }
         }
-        Ok(self.connections.get_mut(name).unwrap())
+        self.start_connection(name)?;
+        if let Some(Link::Starting(task)) = self.links.get_mut(name) {
+            // Cancellation must leave the task owned by the server until it finishes.
+            let result = task.await;
+            self.links.remove(name);
+            self.links.insert(name.to_owned(), Link::Ready(result??));
+        }
+        match self.links.get_mut(name) {
+            Some(Link::Ready(connection)) => Ok(connection),
+            _ => unreachable!("start_connection established this link"),
+        }
     }
 
     async fn connect(
@@ -599,25 +610,7 @@ impl Mcp {
     }
 
     pub async fn close(&mut self) {
-        for task in self.connecting.values() {
-            task.abort();
-        }
-        for (name, task) in self.connecting.drain() {
-            if let Ok(Ok(connection)) = task.await {
-                self.connections.insert(name, connection);
-            }
-        }
-
-        let closing = self
-            .connections
-            .drain()
-            .map(|(_, mut connection)| async move {
-                let _ = connection
-                    .service
-                    .close_with_timeout(Duration::from_secs(2))
-                    .await;
-            });
-        futures_util::future::join_all(closing).await;
+        futures_util::future::join_all(self.links.drain().map(|(_, link)| link.close())).await;
     }
 }
 

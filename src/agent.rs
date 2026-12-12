@@ -603,7 +603,6 @@ impl Agent {
     }
 
     async fn request(&mut self, first_token: &mut Option<Instant>) -> Result<Response> {
-        self.mcp.collect_connections().await;
         let error = match self.request_items(self.context.items(), first_token).await {
             Err(error) if error.is::<RejectedTranscript>() => error,
             result => return result,
