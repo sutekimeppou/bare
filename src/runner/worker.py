@@ -3,7 +3,6 @@
 import ast
 import atexit
 import asyncio
-import copy
 import io
 import json
 import os
@@ -46,73 +45,58 @@ def _store_json(value):
     return encoded.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
+def _entry(key, value):
+    encoded = _store_json(value)
+    size = _utf16_length(encoded)
+    if size > STORE_VALUE_LIMIT:
+        raise ValueError(
+            f"store() value has {size:,} UTF-16 code units of JSON; "
+            f"the limit is {STORE_VALUE_LIMIT:,}. {STORE_HINT}"
+        )
+    return encoded, _utf16_length(key) + size
+
+
 store_lock = Lock()
 store_input = artifacts / "store-input.json"
-store_values = json.loads(store_input.read_bytes()) if store_input.exists() else {}
 store_output = artifacts / "store-output.json"
-store_sizes = {
-    key: _utf16_length(key) + _utf16_length(_store_json(value))
-    for key, value in store_values.items()
-}
-store_total = sum(store_sizes.values())
+# Immutable JSON and its cost travel together. Loading always returns a fresh object.
+store_values = {}
+if store_input.exists():
+    store_values = {k: _entry(k, v) for k, v in json.loads(store_input.read_bytes()).items()}
 
 
 def store(key, value):
     """Save a small JSON value, or delete the key by passing None."""
-    global store_values, store_total
-
+    global store_values
     if not isinstance(key, str):
         raise TypeError("Store keys must be strings")
 
-    entry_size = 0
-    if value is not None:
-        encoded = _store_json(value)
-        value_size = _utf16_length(encoded)
-        if value_size > STORE_VALUE_LIMIT:
-            raise ValueError(
-                f"store() value has {value_size:,} UTF-16 code units of JSON; "
-                f"the limit is {STORE_VALUE_LIMIT:,}. {STORE_HINT}"
-            )
-
-        entry_size = _utf16_length(key) + value_size
-        value = json.loads(encoded)
-
+    entry = None if value is None else _entry(key, value)
     with store_lock:
-        total = store_total - store_sizes.get(key, 0) + entry_size
-        if total > STORE_TOTAL_LIMIT:
+        values = store_values.copy()
+        if entry is None:
+            if values.pop(key, None) is None:
+                return
+        else:
+            values[key] = entry
+        if sum(cost for _, cost in values.values()) > STORE_TOTAL_LIMIT:
             raise ValueError(
                 f"The store is full: keys and values would exceed {STORE_TOTAL_LIMIT:,} "
                 f"UTF-16 code units. Delete keys with store(key, None). {STORE_HINT}"
             )
-
-        values = store_values.copy()
-        if value is None:
-            if key not in values:
-                return
-            del values[key]
-        else:
-            values[key] = value
-
-        snapshot = json.dumps(values, separators=(",", ":"))
+        snapshot = ",".join(f"{json.dumps(k)}:{v}" for k, (v, _) in values.items())
         staged = store_output.with_suffix(".tmp")
-        staged.write_text(snapshot, encoding="ascii")
+        staged.write_text("{" + snapshot + "}", encoding="utf-8")
         staged.replace(store_output)
-
         store_values = values
-        store_total = total
-        if value is None:
-            del store_sizes[key]
-        else:
-            store_sizes[key] = entry_size
 
 
 def load(key):
     """Read a saved value, or None if the key has not been saved."""
     if not isinstance(key, str):
         raise TypeError("Store keys must be strings")
-
     with store_lock:
-        return copy.deepcopy(store_values.get(key))
+        return json.loads(store_values[key][0]) if key in store_values else None
 
 
 def text(value):
