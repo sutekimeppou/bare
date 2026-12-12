@@ -7,6 +7,13 @@ edition = "2024"
 members = ["crates/*"]
 resolver = "3"
 
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+await_holding_lock = "deny"
+large_futures = "deny"
+allow_attributes = "deny"
+
 [workspace.dependencies]
 bare-proto = { path = "crates/bare-proto" }
 bare-auth = { path = "crates/bare-auth" }
@@ -52,6 +59,9 @@ unicode-width = "0.2"
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2"
 url = "2"
+
+[lints]
+workspace = true
 
 [dependencies]
 anyhow.workspace = true
