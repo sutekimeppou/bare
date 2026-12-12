@@ -1,9 +1,12 @@
 """Helpers installed in each fresh Python execution."""
 
 import ast
+import atexit
 import asyncio
 import copy
+import io
 import json
+import os
 import shutil
 import socket
 import struct
@@ -114,8 +117,103 @@ def text(value):
     print(value)
 
 
+# Only observe successful calls made by tool code, not imports or worker I/O.
+file_ops = set()
+shell_ops = []
+shell_bytes = 0
+pending_io = {}
+
+
+def save_activity():
+    if shell_bytes > 1024 * 1024 or len(file_ops) >= 4096:
+        return  # Fall back to the original invocation counts.
+    if file_ops or shell_ops:
+        files = [(op, path) for op, path in file_ops
+                 if ("write", path) not in file_ops or os.path.isfile(path)]
+        data = json.dumps((files, shell_ops))
+        (artifacts / "activity").write_text(data, encoding="ascii")
+
+
+def record_file(operation, path):
+    if len(file_ops) < 4096 and isinstance(path, (Path, str, bytes)):
+        try:
+            path = os.path.abspath(os.fsdecode(path))
+            if os.path.isfile(path):
+                file_ops.add((operation, path))
+        except FileNotFoundError:
+            pass  # The script removed its current directory.
+
+
+def opened(path, mode):
+    record_file("write" if any(c in mode for c in "wax") else "read", path)
+
+
+def path_return(code, offset, result):
+    frame = sys._getframe(1)
+    if not frame.f_back or frame.f_back.f_code.co_filename != "<bare>":
+        return
+    if code.co_name == "open":
+        opened(result.name, result.mode)
+    elif code.co_name in ("rename", "replace"):
+        record_file("write", result)
+    else:
+        record_file(code.co_name.split("_")[0], frame.f_locals["self"])
+
+
+# Audit supplies the arguments; C_RETURN confirms the operation succeeded.
+def audit(event, args):
+    if event not in ("open", "os.rename"):
+        return
+    # A custom opener may itself call open() before the outer call returns.
+    frame = sys._getframe(1)
+    if frame.f_code.co_filename == "<bare>":
+        if event == "open" and args[1] is not None:
+            pending_io[id(frame)] = args[:2]
+        elif event == "os.rename":
+            pending_io[id(frame)] = (args[1], "w") if args[3] == -1 else None
+
+
+def io_failed(code, offset, func, first):
+    pending_io.pop(id(sys._getframe(1)), None)
+
+
+def io_return(code, offset, func, first):
+    if func is open or func is os.replace or func is os.rename:
+        if pending := pending_io.pop(id(sys._getframe(1)), None):
+            opened(*pending)
+    elif type(first) in (io.TextIOWrapper, io.BufferedReader, io.BufferedWriter, io.BufferedRandom, io.FileIO):
+        name = getattr(func, "__name__", None)
+        # Ordinary opens were already recorded, relative to the cwd at open time.
+        if name in ("read", "readline", "readlines", "write", "writelines") and "+" in getattr(first, "mode", ""):
+            record_file("write" if name.startswith("write") else "read", first.name)
+
+
+def monitor(script):
+    tool = 3
+    events = sys.monitoring.events
+    sys.monitoring.use_tool_id(tool, "Bare")
+    sys.monitoring.register_callback(tool, events.PY_RETURN, path_return)
+    for method in (Path.read_text, Path.read_bytes, Path.write_text, Path.write_bytes, Path.open, Path.rename, Path.replace):
+        sys.monitoring.set_local_events(tool, method.__code__, events.PY_RETURN)
+    sys.addaudithook(audit)
+    sys.monitoring.register_callback(tool, events.C_RETURN, io_return)
+    sys.monitoring.register_callback(tool, events.C_RAISE, io_failed)
+    pending = [script]
+    while pending:
+        code = pending.pop()
+        if not {"open", "rename", "replace", "read", "readline", "readlines", "write", "writelines"}.isdisjoint(code.co_names):
+            sys.monitoring.set_local_events(tool, code, events.CALL)
+        pending.extend(c for c in code.co_consts if isinstance(c, type(script)))
+    atexit.register(save_activity)
+
+
 def bash(command, capture=True):
     """Run Bash and capture stdout and stderr in stdout unless capture is False."""
+    global shell_bytes
+    try:
+        cwd = os.getcwd()
+    except FileNotFoundError:
+        cwd = ""
     with subprocess.Popen(
         ["bash", "-c", command],
         stdin=subprocess.DEVNULL,
@@ -134,7 +232,12 @@ def bash(command, capture=True):
             if len(data) > OUTPUT_LIMIT:
                 output += "\n[Captured output clipped]"
 
-        return subprocess.CompletedProcess(command, process.wait(), stdout=output)
+        status = process.wait()
+        source = os.fsdecode(command) if cwd else ""
+        shell_bytes += len(source) + len(cwd) + 16
+        if shell_bytes <= 1024 * 1024:
+            shell_ops.append((cwd, source, status))
+        return subprocess.CompletedProcess(command, status, stdout=output)
 
 
 class _Discard:
@@ -217,6 +320,7 @@ source = sys.stdin.buffer.read()
 sys.argv = ["<bare>"]
 sys.path.insert(0, str(Path.cwd()))
 script = compile(source, "<bare>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+monitor(script)
 pending = eval(
     script,
     {

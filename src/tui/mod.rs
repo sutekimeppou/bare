@@ -47,6 +47,7 @@ use self::screen::{Links, Screen, paint_retained_row};
 use self::smooth_scroll::{FRAME_INTERVAL, SmoothScroll};
 use self::status::Status;
 use self::timeline::{Link, Row, Timeline, ToolToggle, clean, decoration};
+use crate::activity::Action;
 use crate::agent::{self, Command, Outcome, Steering};
 use crate::attachments::{self, Image, Prompt};
 use crate::commands::{Builtin, CommandItem, menu_items};
@@ -2418,7 +2419,7 @@ fn work_summary(entries: &[Entry]) -> String {
     if summary.is_empty() {
         "Commentary".into()
     } else {
-        format!("{summary}, with commentary")
+        summary
     }
 }
 
@@ -2490,90 +2491,117 @@ fn close_rail(rows: &mut [Row], width: usize) {
 }
 
 fn activity_summary(entries: &[Entry]) -> String {
-    let mut python_calls = 0usize;
-    let mut transcript_edits = 0usize;
-    let mut failed_edits = 0usize;
-    let mut shell_commands = 0u64;
-    let mut other = BTreeMap::new();
-    let mut calls_by_server = BTreeMap::new();
+    #[derive(PartialEq)]
+    enum Item<'a> {
+        Files(&'static str),
+        Frequency(&'static str),
+        Outcome(&'static str),
+        Ran(&'static str),
+        Server(&'a str),
+        Other(&'a str),
+    }
+
+    let mut reads = HashSet::new();
+    let mut edits = HashSet::new();
+    let mut inspected_git = false;
+    let mut items: Vec<(Item, u64)> = Vec::new();
+    let mut add = |item, count| {
+        if let Some((_, total)) = items.iter_mut().find(|(key, _)| *key == item) {
+            *total = total.saturating_add(count);
+        } else if count > 0 {
+            items.push((item, count));
+        }
+    };
     for entry in entries {
         let Entry::Activity {
-            summary, mcp_calls, ..
+            summary,
+            actions,
+            mcp_calls,
+            ..
         } = entry
         else {
             if let Entry::Notice { text } = entry {
                 match transcript_edit(text) {
-                    Some(TranscriptEdit::Applied) => transcript_edits += 1,
-                    Some(TranscriptEdit::Rejected) => failed_edits += 1,
+                    Some(TranscriptEdit::Applied) => add(Item::Frequency("edited transcript"), 1),
+                    Some(TranscriptEdit::Rejected) => {
+                        add(Item::Outcome("failed to edit transcript"), 1)
+                    }
                     None => {}
                 }
             }
             continue;
         };
-        python_calls += 1;
+        for action in actions {
+            match action {
+                Action::Read(id) => add(Item::Files("read"), u64::from(reads.insert(id))),
+                Action::Edit(id) => add(Item::Files("edited"), u64::from(edits.insert(id))),
+                Action::Search => add(Item::Frequency("searched"), 1),
+                Action::GitInspect => inspected_git = true,
+                Action::Git => add(Item::Ran("Git command"), 1),
+                Action::Commit => add(Item::Outcome("committed"), 1),
+                Action::Push => add(Item::Outcome("pushed"), 1),
+                Action::Shell => add(Item::Ran("shell command"), 1),
+            }
+        }
 
+        // Older journals only have the model-facing summary.
         let commands = summary.strip_prefix("Ran ").and_then(|tail| {
             tail.strip_suffix(" shell commands")
                 .or_else(|| tail.strip_suffix(" shell command"))
                 .and_then(|count| count.parse::<u64>().ok())
         });
         if let Some(commands) = commands {
-            shell_commands = shell_commands.saturating_add(commands);
-        } else if summary != "Ran Python" {
-            *other.entry(summary).or_insert(0usize) += 1;
+            if actions.is_empty() {
+                add(Item::Ran("shell command"), commands);
+            }
+        } else if summary == "Ran Python" {
+            if actions.is_empty() && mcp_calls.is_empty() {
+                add(Item::Ran("Python call"), 1);
+            }
+        } else {
+            add(Item::Other(summary), 1);
         }
 
         for (server, count) in mcp_calls {
-            *calls_by_server.entry(server).or_insert(0usize) += count;
+            add(Item::Server(server), *count as u64);
         }
     }
 
     let mut parts = Vec::new();
-    if python_calls > 0 {
-        let unit = if python_calls == 1 { "call" } else { "calls" };
-        parts.push(format!("Ran {python_calls} Python {unit}"));
-    }
-    if shell_commands > 0 {
-        let unit = if shell_commands == 1 { "call" } else { "calls" };
-        parts.push(format!("{shell_commands} shell {unit}"));
-    }
-
-    let mut calls: Vec<_> = calls_by_server.into_iter().collect();
-    calls.sort_by_key(|&(server, count)| (std::cmp::Reverse(count), server));
-    for (server, count) in calls {
-        let unit = if count == 1 { "call" } else { "calls" };
-        let server = clean(server).replace(['\n', '\t'], " ");
-        parts.push(format!("{count} {server} {unit}"));
-    }
-    for (summary, count) in other {
-        let summary = clean(summary).replace(['\n', '\t'], " ");
-        parts.push(if count == 1 {
-            summary
-        } else {
-            format!("{summary} {count} times")
-        });
-    }
-
-    if transcript_edits > 0 {
-        let verb = if parts.is_empty() { "Edited" } else { "edited" };
-        let frequency = if transcript_edits == 1 {
-            "once".to_owned()
-        } else {
-            format!("{transcript_edits} times")
+    let mut previous_ran = false;
+    for (item, count) in items {
+        let suffix = if count == 1 { "" } else { "s" };
+        let mut part = match item {
+            Item::Files(verb) => format!("{verb} {count} file{suffix}"),
+            Item::Frequency(verb) if count == 1 => format!("{verb} once"),
+            Item::Outcome(verb) if count == 1 => verb.to_owned(),
+            Item::Frequency(verb) | Item::Outcome(verb) => format!("{verb} {count} times"),
+            Item::Ran(unit) => {
+                let verb = if previous_ran { "" } else { "ran " };
+                format!("{verb}{count} {unit}{suffix}")
+            }
+            Item::Server(server) => {
+                let server = clean(server).replace(['\n', '\t'], " ");
+                format!("{count} {server} call{suffix}")
+            }
+            Item::Other(summary) => {
+                let summary = clean(summary).replace(['\n', '\t'], " ");
+                if count == 1 {
+                    summary
+                } else {
+                    format!("{summary} {count} times")
+                }
+            }
         };
-        parts.push(format!("{verb} transcript {frequency}"));
+        if parts.is_empty() && !matches!(item, Item::Other(_)) {
+            part[..1].make_ascii_uppercase();
+        }
+        previous_ran = matches!(item, Item::Ran(_));
+        parts.push(part);
     }
-
-    if failed_edits > 0 {
-        let verb = if parts.is_empty() { "Failed" } else { "failed" };
-        let suffix = if failed_edits == 1 {
-            String::new()
-        } else {
-            format!(" {failed_edits} times")
-        };
-        parts.push(format!("{verb} to edit transcript{suffix}"));
+    if inspected_git && parts.is_empty() {
+        return "Checked Git".into();
     }
-
     parts.join(", ")
 }
 

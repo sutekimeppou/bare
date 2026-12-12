@@ -471,6 +471,7 @@ impl Agent {
                 }));
                 self.record(Entry::Activity {
                     summary: result.summary,
+                    actions: result.actions,
                     detail: result.detail,
                     work_ms: take_work_time(&mut work_since),
                     code,
@@ -641,6 +642,7 @@ impl Agent {
             args.code.clone(),
             &self.session.info.cwd,
             &self.root,
+            self.context.path(),
             cancel,
             &mut self.mcp,
             self.python_store.as_deref(),

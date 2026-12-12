@@ -1,7 +1,7 @@
 mod python;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use std::{fs, io};
@@ -34,6 +34,7 @@ const DEADLINE: Duration = Duration::from_secs(120);
 
 pub struct ToolResult {
     pub summary: String,
+    pub actions: Vec<crate::activity::Action>,
     pub detail: String,
     pub images: Vec<String>,
     pub mcp_calls: BTreeMap<String, usize>,
@@ -44,6 +45,7 @@ impl ToolResult {
     pub fn message(summary: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             summary: summary.into(),
+            actions: Vec::new(),
             detail: detail.into(),
             images: Vec::new(),
             mcp_calls: BTreeMap::new(),
@@ -79,6 +81,7 @@ pub async fn run(
     code: String,
     cwd: &Path,
     root: &Path,
+    transcript: PathBuf,
     cancel: &CancellationToken,
     mcp: &mut Mcp,
     python_store: Option<&str>,
@@ -180,9 +183,15 @@ pub async fn run(
     let commands = tokio::fs::metadata(artifacts.path().join("commands"))
         .await
         .map_or(0, |file| file.len());
-    let (images, image_errors) = tokio::task::spawn_blocking(move || load_images(artifacts.path()))
-        .await
-        .unwrap_or_else(|_| (Vec::new(), vec!["Could not process tool images".into()]));
+    let (images, image_errors, actions) = tokio::task::spawn_blocking(move || {
+        let (images, errors) = load_images(artifacts.path());
+        let session_dir = transcript
+            .parent()
+            .expect("transcript is inside session directory");
+        let actions = crate::activity::collect(artifacts.path(), session_dir);
+        (images, errors, actions)
+    })
+    .await?;
     for error in image_errors {
         append_line(&mut detail, &format!("[{error}]"));
     }
@@ -200,6 +209,7 @@ pub async fn run(
     };
     Ok(ToolResult {
         summary,
+        actions,
         detail,
         images,
         mcp_calls,

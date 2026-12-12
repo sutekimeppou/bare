@@ -33,6 +33,8 @@ pub enum Entry {
     },
     Activity {
         summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        actions: Vec<crate::activity::Action>,
         detail: String,
         #[serde(default)]
         work_ms: u64,
