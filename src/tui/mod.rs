@@ -249,6 +249,8 @@ pub struct View {
     dirty_draft: bool,
     draft_start: ChatPosition,
     work_blocks: Vec<ChatPosition>,
+    work_started: Option<Instant>,
+    work_seconds: u64,
     relayout_from: Option<ChatPosition>,
     chat: Rect,
     top: Option<usize>,
@@ -309,6 +311,8 @@ impl View {
             dirty_draft: false,
             draft_start: ChatPosition::default(),
             work_blocks: Vec::new(),
+            work_started: None,
+            work_seconds: 0,
             relayout_from: None,
             chat: Rect::default(),
             top: None,
@@ -348,6 +352,16 @@ impl View {
             tokio::select! {
                 _ = hangup.recv() => return Ok(Exit::Disconnected),
                 _ = terminal_check.tick() => {
+                    if let Some(started) = self.work_started
+                        && self.draft_phase != Some(MessagePhase::FinalAnswer)
+                        && (self.draft.is_empty() || self.draft_phase == Some(MessagePhase::Commentary))
+                        && started.elapsed().as_secs() != self.work_seconds
+                    {
+                        self.work_seconds = started.elapsed().as_secs();
+                        self.relayout_trailing_work();
+                        self.dirty_draft |= self.draft_phase == Some(MessagePhase::Commentary);
+                        dirty |= self.relayout_from.is_some() || self.dirty_draft;
+                    }
                     // A pane can disappear without delivering SIGHUP or a Crossterm event.
                     if terminal_disconnected()? {
                         return Ok(Exit::Disconnected);
@@ -1099,6 +1113,7 @@ impl View {
                         }
                 );
                 if settles {
+                    self.work_started = None;
                     self.settle_trailing_work();
                 }
                 if matches!(entry, Entry::Assistant { .. }) {
@@ -1106,6 +1121,8 @@ impl View {
                     self.draft_phase = None;
                 }
                 if matches!(entry, Entry::User { .. }) {
+                    self.work_started = Some(Instant::now());
+                    self.work_seconds = 0;
                     self.prompt_entries.push(self.history.len());
                 }
                 self.history.push(entry);
@@ -1224,6 +1241,9 @@ impl View {
                 });
             }
             agent::Event::Finished(outcome) => {
+                if self.work_started.take().is_some() {
+                    self.relayout_trailing_work();
+                }
                 let was_turn = self.cancel.take().is_some();
                 let next = self.steering.lock().unwrap().pop_front();
                 if let Some(prompt) = next {
@@ -1815,7 +1835,14 @@ impl View {
             let toggle = ToolToggle::Work(work_start);
             let open = self.is_work_open(work_start, true);
             if trailing.is_none() {
-                work_header(&mut self.timeline, &[], width, toggle, open);
+                work_header(
+                    &mut self.timeline,
+                    &[],
+                    width,
+                    toggle,
+                    open,
+                    self.work_seconds,
+                );
             }
             if !open {
                 return;
@@ -1895,6 +1922,19 @@ impl View {
                     && !self.draft.is_empty()
                     && open;
 
+                let seconds = if self.work_started.is_some() && end == self.history.len() {
+                    self.work_seconds
+                } else {
+                    let remaining = match self.history.get(end) {
+                        Some(Entry::Assistant {
+                            commentary: false,
+                            work_ms,
+                            ..
+                        }) => *work_ms,
+                        _ => 0,
+                    };
+                    work_ms(&self.history[index..end]).saturating_add(remaining) / 1000
+                };
                 Self::draw_work_block(
                     &self.expanded_tools,
                     &mut self.timeline,
@@ -1905,6 +1945,7 @@ impl View {
                     messages,
                     open,
                     live_commentary,
+                    seconds,
                 );
                 index = end;
                 continue;
@@ -1955,6 +1996,7 @@ impl View {
         messages: usize,
         open: bool,
         continues: bool,
+        seconds: u64,
     ) {
         if messages == 0 {
             Self::draw_tool_stretch(
@@ -1963,13 +2005,20 @@ impl View {
                 width,
                 start,
                 &history[start..end],
-                true,
+                Some(seconds),
             );
             return;
         }
 
         let work_toggle = ToolToggle::Work(start);
-        work_header(document, &history[start..end], width, work_toggle, open);
+        work_header(
+            document,
+            &history[start..end],
+            width,
+            work_toggle,
+            open,
+            seconds,
+        );
         if !open {
             return;
         }
@@ -2019,7 +2068,7 @@ impl View {
                     inner_width,
                     stretch_start,
                     &history[stretch_start..index],
-                    false,
+                    None,
                 );
                 work_branch(&mut document.rows[segment..], width, work_toggle);
                 endpoint = (!expanded).then_some(segment);
@@ -2045,8 +2094,9 @@ impl View {
         width: usize,
         start: usize,
         entries: &[Entry],
-        top_level: bool,
+        top_level_seconds: Option<u64>,
     ) -> bool {
+        let top_level = top_level_seconds.is_some();
         let group = ToolToggle::Group(start);
         let details = entries.iter().enumerate().filter(|(_, entry)| {
             !matches!(entry, Entry::Notice { text } if matches!(transcript_edit(text), Some(TranscriptEdit::Applied)))
@@ -2062,7 +2112,7 @@ impl View {
         summary_label(
             document,
             &activity_summary(entries),
-            entries,
+            top_level_seconds.unwrap_or_else(|| work_ms(entries) / 1000),
             summary_width,
             group,
         );
@@ -2394,12 +2444,13 @@ fn work_header(
     width: usize,
     toggle: ToolToggle,
     open: bool,
+    seconds: u64,
 ) {
     let first = document.rows.len();
     summary_label(
         document,
         &work_summary(entries),
-        entries,
+        seconds,
         rail_content_width(width),
         toggle,
     );
@@ -2612,20 +2663,22 @@ fn activity_summary(entries: &[Entry]) -> String {
     parts.join(", ")
 }
 
-fn summary_label(
-    document: &mut Timeline,
-    label: &str,
-    entries: &[Entry],
-    width: usize,
-    toggle: ToolToggle,
-) {
-    let elapsed_ms = entries.iter().fold(0u64, |total, entry| match entry {
+fn work_ms(entries: &[Entry]) -> u64 {
+    entries.iter().fold(0u64, |total, entry| match entry {
         Entry::Assistant { work_ms, .. } | Entry::Activity { work_ms, .. } => {
             total.saturating_add(*work_ms)
         }
         _ => total,
-    });
-    let seconds = elapsed_ms / 1000;
+    })
+}
+
+fn summary_label(
+    document: &mut Timeline,
+    label: &str,
+    seconds: u64,
+    width: usize,
+    toggle: ToolToggle,
+) {
     let duration = [
         (seconds / 3600, 'h'),
         (seconds / 60 % 60, 'm'),

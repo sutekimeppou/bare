@@ -426,6 +426,7 @@ impl Agent {
                 return Ok(Outcome::Cancelled);
             };
             let Response {
+                final_started,
                 mut items,
                 usage,
                 tier,
@@ -438,13 +439,14 @@ impl Agent {
             self.context.accept_edit()?;
 
             let has_calls = items.iter().any(|item| item["type"] == "function_call");
+            // Include the last reasoning interval, but not time streaming the final reply.
+            let work_end = if has_calls {
+                Instant::now()
+            } else {
+                final_started.unwrap_or_else(Instant::now)
+            };
             for (text, commentary) in assistant_messages(&items, has_calls) {
-                // Only time work shown in the summary, not the final reply.
-                let work_ms = if commentary {
-                    take_work_time(&mut work_since)
-                } else {
-                    0
-                };
+                let work_ms = take_work_time(&mut work_since, work_end);
                 self.record(Entry::Assistant {
                     text,
                     commentary,
@@ -473,7 +475,7 @@ impl Agent {
                     summary: result.summary,
                     actions: result.actions,
                     detail: result.detail,
-                    work_ms: take_work_time(&mut work_since),
+                    work_ms: take_work_time(&mut work_since, Instant::now()),
                     code,
                     mcp_calls: result.mcp_calls,
                     python_store: result.python_store.clone(),
@@ -685,8 +687,7 @@ fn timestamp_ms() -> u128 {
         .as_millis()
 }
 
-fn take_work_time(since: &mut Instant) -> u64 {
-    let now = Instant::now();
+fn take_work_time(since: &mut Instant, now: Instant) -> u64 {
     now.duration_since(std::mem::replace(since, now))
         .as_millis() as u64
 }

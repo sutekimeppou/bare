@@ -92,6 +92,7 @@ pub struct OutputDetails {
 }
 
 pub struct Response {
+    pub final_started: Option<Instant>,
     pub items: Vec<Value>,
     pub usage: Option<Usage>,
     pub tier: Option<String>,
@@ -263,6 +264,7 @@ impl OpenAi {
             .await?;
         let mut events = check_status(response).await?.bytes_stream().eventsource();
 
+        let mut final_started = None;
         while let Some(event) = events.next().await {
             let event = match event {
                 Ok(event) => event,
@@ -305,6 +307,9 @@ impl OpenAi {
                         Some("final_answer") => Some(MessagePhase::FinalAnswer),
                         _ => None,
                     };
+                    if phase != Some(MessagePhase::Commentary) {
+                        final_started.get_or_insert_with(Instant::now);
+                    }
                     delta(ResponseDelta::MessageStarted(phase));
                 }
                 "response.output_text.delta" | "response.refusal.delta" => {
@@ -322,7 +327,12 @@ impl OpenAi {
                     let items = serde_json::from_value(data["response"]["output"].take())?;
                     let usage = serde_json::from_value(data["response"]["usage"].take())?;
                     let tier = data["response"]["service_tier"].as_str().map(str::to_owned);
-                    return Ok(Response { items, usage, tier });
+                    return Ok(Response {
+                        items,
+                        usage,
+                        tier,
+                        final_started,
+                    });
                 }
                 "response.failed" | "error" => {
                     let error = data.pointer("/response/error").unwrap_or(&data);
