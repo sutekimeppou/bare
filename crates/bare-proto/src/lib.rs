@@ -256,6 +256,7 @@ pub enum Entry {
         text: String,
         timestamp_ms: u64,
         prompt_id: Uuid,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<SavedImage>,
     },
     Assistant {
