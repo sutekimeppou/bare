@@ -413,7 +413,7 @@ pub enum Command<C> {
 
 pub enum Event {
     Background(BackgroundTask),
-    TaskFinished(u64, String),
+    TaskFinished(u64),
     Chats(Result<(Vec<SavedChat>, usize), String>),
     RecallImages(Uuid, Result<Vec<Image>, String>),
     Attached(Uuid, Result<Paste, String>),

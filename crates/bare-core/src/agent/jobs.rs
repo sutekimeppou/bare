@@ -152,7 +152,7 @@ impl Agent {
             // Don't wait for the next model response to update /tasks.
             let notified = visible.load(Ordering::Acquire);
             if notified {
-                let _ = events.send(Event::TaskFinished(id, result.summary.clone()));
+                let _ = events.send(Event::TaskFinished(id));
             }
             Finished { result, notified }
         });
@@ -233,7 +233,7 @@ impl Agent {
         }
         if job.background.load(Ordering::Acquire) {
             if !notified {
-                self.emit(Event::TaskFinished(id, result.summary.clone()));
+                self.emit(Event::TaskFinished(id));
             }
             result.summary = format!("Execution #{id} finished: {}", result.summary);
         }
