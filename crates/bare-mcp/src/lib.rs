@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
@@ -23,7 +23,7 @@ use rmcp::transport::auth::AuthClient;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
-use rmcp::{ClientLifecycleMode, ClientServiceExt};
+use rmcp::{ClientCacheConfig, ClientLifecycleMode, ClientServiceExt};
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -61,7 +61,7 @@ impl Drop for ProcessGroup {
 struct Connection {
     service: RunningService<RoleClient, ()>,
     _process: Option<ProcessGroup>,
-    tools: ToolCache,
+    client: Arc<Client>,
 }
 
 enum Link {
@@ -95,46 +95,53 @@ fn lifecycle() -> ClientLifecycleMode {
     }
 }
 
-type ToolCache = Arc<tokio::sync::Mutex<Option<(Instant, Arc<[Tool]>)>>>;
-type PeerState = Result<(Peer<RoleClient>, ToolCache), &'static str>;
-
-#[derive(Clone)]
-struct Monitor {
-    state: watch::Receiver<Option<PeerState>>,
+struct Client {
+    peer: Peer<RoleClient>,
     limit: Duration,
 }
 
-impl Monitor {
-    async fn tools(mut self) -> Result<Arc<[Tool]>, &'static str> {
-        let (peer, cache) = self
-            .state
-            .wait_for(Option::is_some)
+impl Client {
+    async fn tools(&self) -> Result<Vec<Tool>> {
+        timeout(self.limit, self.peer.list_all_tools())
             .await
-            .map_err(|_| "disconnected")?
-            .clone()
-            .ok_or("disconnected")??;
-        cached_tools(&cache, &peer, self.limit).await
+            .context("Listing MCP tools timed out")?
+            .context("Could not list MCP tools")
     }
 }
 
-async fn cached_tools(
-    cache: &ToolCache,
-    peer: &Peer<RoleClient>,
-    limit: Duration,
-) -> Result<Arc<[Tool]>, &'static str> {
-    let mut slot = cache.lock().await;
-    if let Some((when, tools)) = &*slot
-        && when.elapsed() < Duration::from_secs(30)
-    {
-        return Ok(tools.clone());
+impl Connection {
+    async fn new(
+        service: RunningService<RoleClient, ()>,
+        process: Option<ProcessGroup>,
+        limit: Duration,
+    ) -> Self {
+        let peer = service.peer().clone();
+        // The SDK caches each page per peer, respecting ttlMs (including zero) and cacheScope.
+        let mut config = ClientCacheConfig::default().with_serve_stale_on_error(false);
+        if peer
+            .peer_info()
+            .is_some_and(|info| info.protocol_version.has_initialize())
+        {
+            config = config.with_default_ttl(Duration::from_secs(30));
+        }
+        peer.set_response_cache_config(config).await;
+        Self {
+            client: Arc::new(Client { peer, limit }),
+            service,
+            _process: process,
+        }
     }
-    let tools: Arc<[Tool]> = timeout(limit, peer.list_all_tools())
+}
+
+type PeerState = Result<Arc<Client>, &'static str>;
+
+async fn ready(mut state: watch::Receiver<Option<PeerState>>) -> Result<Arc<Client>, &'static str> {
+    state
+        .wait_for(Option::is_some)
         .await
-        .map_err(|_| "timed out")?
-        .map_err(|_| "could not list tools")?
-        .into();
-    *slot = Some((Instant::now(), tools.clone()));
-    Ok(tools)
+        .map_err(|_| "disconnected")?
+        .clone()
+        .ok_or("disconnected")?
 }
 
 pub struct Mcp {
@@ -200,7 +207,7 @@ impl Mcp {
             Cli::Tools { server } => {
                 let result = self.tools(&server).await;
                 self.close().await;
-                for tool in result?.iter() {
+                for tool in result? {
                     let description = tool.description.as_deref().unwrap_or("");
                     println!(
                         "{}\t{}",
@@ -337,28 +344,27 @@ impl Mcp {
             .collect();
         let _ = events.send(bare_proto::Event::Mcp(views));
         for (name, state) in &self.states {
-            let monitor = Monitor {
-                state: state.subscribe(),
-                limit: self.timeout(name),
-            };
+            let state = state.subscribe();
             let name = name.clone();
             let tx = events.downgrade();
             tokio::spawn(async move {
-                let result = monitor
-                    .tools()
-                    .await
-                    .map(|tools| {
-                        tools
-                            .iter()
-                            .map(|t| {
-                                (
-                                    t.name.to_string(),
-                                    t.description.as_deref().unwrap_or_default().to_owned(),
-                                )
-                            })
-                            .collect()
-                    })
-                    .map_err(str::to_owned);
+                let result = async {
+                    let client = ready(state).await.map_err(anyhow::Error::msg)?;
+                    client.tools().await
+                }
+                .await
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .map(|t| {
+                            (
+                                t.name.to_string(),
+                                t.description.as_deref().unwrap_or_default().to_owned(),
+                            )
+                        })
+                        .collect()
+                })
+                .map_err(|error| error.to_string());
                 if let Some(tx) = tx.upgrade() {
                     let _ = tx.send(bare_proto::Event::McpTools(name, generation, result));
                 }
@@ -413,14 +419,15 @@ impl Mcp {
         let task = tokio::spawn({
             let name = name.clone();
             async move {
-                let result = timeout(limit, Self::connect(&root, &cwd, http, &name, &server))
-                    .await
-                    .with_context(|| format!("Connecting to MCP server {name} timed out"))
-                    .and_then(|result| result);
+                let result = timeout(
+                    limit,
+                    Self::connect(&root, &cwd, http, &name, &server, limit),
+                )
+                .await
+                .with_context(|| format!("Connecting to MCP server {name} timed out"))
+                .and_then(|result| result);
                 state.send_replace(Some(match &result {
-                    Ok(connection) => {
-                        Ok((connection.service.peer().clone(), connection.tools.clone()))
-                    }
+                    Ok(connection) => Ok(connection.client.clone()),
                     Err(error) if error.to_string().contains("needs authorization") => {
                         Err("authentication required")
                     }
@@ -434,22 +441,15 @@ impl Mcp {
         Ok(())
     }
 
-    async fn tools(&mut self, name: &str) -> Result<Arc<[Tool]>> {
-        let limit = self.timeout(name);
-        let connection = self.connection(name).await?;
-
-        cached_tools(&connection.tools, connection.service.peer(), limit)
+    async fn tools(&mut self, name: &str) -> Result<Vec<Tool>> {
+        self.client(name)
+            .await?
+            .tools()
             .await
-            .map_err(|e| anyhow::anyhow!("{name}: {e}"))
+            .with_context(|| format!("MCP server {name}"))
     }
 
-    async fn tool_peer(&mut self, server: &str) -> Result<(Duration, Peer<RoleClient>)> {
-        let limit = self.timeout(server);
-        let peer = self.connection(server).await?.service.peer().clone();
-        Ok((limit, peer))
-    }
-
-    async fn connection(&mut self, name: &str) -> Result<&mut Connection> {
+    async fn client(&mut self, name: &str) -> Result<Arc<Client>> {
         // A background connection may have failed or closed before its first use.
         if let Some(link) = self.links.get(name) {
             let stale = match link {
@@ -457,7 +457,7 @@ impl Mcp {
                 Link::Starting(task) => {
                     task.is_finished()
                         && !matches!(
-                            &*self.states[name].borrow(), Some(Ok((peer,_))) if !peer.is_transport_closed()
+                            &*self.states[name].borrow(), Some(Ok(client)) if !client.peer.is_transport_closed()
                         )
                 }
             };
@@ -473,7 +473,7 @@ impl Mcp {
             self.links.insert(name.to_owned(), Link::Ready(result??));
         }
         match self.links.get_mut(name) {
-            Some(Link::Ready(connection)) => Ok(connection),
+            Some(Link::Ready(connection)) => Ok(connection.client.clone()),
             _ => unreachable!("start_connection established this link"),
         }
     }
@@ -484,6 +484,7 @@ impl Mcp {
         http: reqwest::Client,
         name: &str,
         server: &McpServer,
+        limit: Duration,
     ) -> Result<Connection> {
         if let Some(url) = &server.url {
             let (config, authorization) = http_config(url, server)?;
@@ -517,11 +518,7 @@ impl Mcp {
                 }
             }
             .map_err(|error| connection_error(name, error))?;
-            return Ok(Connection {
-                service,
-                _process: None,
-                tools: ToolCache::default(),
-            });
+            return Ok(Connection::new(service, None, limit).await);
         }
 
         let executable = expand_home(
@@ -565,11 +562,7 @@ impl Mcp {
             ().serve_with_lifecycle(transport, lifecycle())
                 .await
                 .map_err(|error| connection_error(name, error))?;
-        Ok(Connection {
-            service,
-            _process: group,
-            tools: ToolCache::default(),
-        })
+        Ok(Connection::new(service, group, limit).await)
     }
 
     fn auth_state(&self, name: &str) -> AuthState {

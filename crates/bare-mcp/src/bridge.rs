@@ -152,7 +152,7 @@ async fn dispatch(
             tool,
             arguments,
         } => {
-            let (limit, peer) = mcp.lock().await.tool_peer(&server).await?;
+            let client = mcp.lock().await.client(&server).await?;
             *calls
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -161,7 +161,7 @@ async fn dispatch(
 
             // A timed-out invocation may already have run. Don't retry it.
             let request = CallToolRequestParams::new(tool).with_arguments(arguments);
-            let result = timeout(limit, peer.call_tool(request))
+            let result = timeout(client.limit, client.peer.call_tool(request))
                 .await
                 .with_context(|| format!("MCP call to {server} timed out"))?
                 .with_context(|| format!("MCP call to {server} failed"))?;
