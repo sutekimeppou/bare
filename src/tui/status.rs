@@ -39,7 +39,8 @@ impl Status {
             Self::Error => "Task failed",
             _ => return Ok(()),
         };
-        write!(out, "\x1b]777;notify;Bare;{message}\x1b\\")?;
+        // Leave the title to Rex, which already identifies the source tab.
+        write!(out, "\x1b]777;notify;;{message}\x1b\\")?;
         out.flush()
     }
 
