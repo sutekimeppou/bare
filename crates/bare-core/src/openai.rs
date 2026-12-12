@@ -210,6 +210,9 @@ impl OpenAi {
             }],
         });
 
+        if let Some(verbosity) = settings.verbosity {
+            request["text"] = json!({"verbosity": verbosity});
+        }
         if let Some(effort) = &settings.reasoning_effort {
             request["reasoning"] = json!({"effort": effort});
         }

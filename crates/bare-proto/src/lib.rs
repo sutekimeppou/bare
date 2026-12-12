@@ -28,8 +28,17 @@ pub enum TranscriptEdit {
     Restored { saved: bool, error: String },
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verbosity {
+    Low,
+    Medium,
+    High,
+}
+
 #[derive(Clone, Default, Deserialize)]
 pub struct ModelSettings {
+    pub verbosity: Option<Verbosity>,
     pub reasoning_effort: Option<String>,
     pub service_tier: Option<String>,
     pub prompt_file: Option<PathBuf>,
