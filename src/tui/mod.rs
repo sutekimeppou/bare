@@ -940,6 +940,7 @@ impl View {
         }
 
         match Builtin::from_input(text) {
+            Some(Builtin::Copy) => self.copy_last_message(),
             Some(Builtin::New) => return self.switch_chat(None),
             Some(Builtin::Fork) if self.status.is_working() => {
                 self.flash = Some("Wait for the current turn to finish before forking".into());
@@ -1389,12 +1390,18 @@ impl View {
         let Some(text) = self.timeline.copied.get(range) else {
             return;
         };
-        self.flash = Some(
-            match execute!(stdout(), CopyToClipboard::to_clipboard_from(text)) {
-                Ok(()) => "Copied to clipboard".into(),
-                Err(error) => format!("Could not copy: {error}"),
-            },
-        );
+        self.flash = Some(copy_to_clipboard(text));
+    }
+
+    fn copy_last_message(&mut self) {
+        let message = self.history.iter().rev().find_map(|entry| match entry {
+            Entry::Assistant { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        });
+        self.flash = Some(match message {
+            Some(text) => copy_to_clipboard(text),
+            None => "No assistant message to copy yet".into(),
+        });
     }
 
     fn paste_text(&mut self, text: &str) {
@@ -2292,6 +2299,13 @@ impl View {
             Paragraph::new(Text::from(lines)).block(Block::bordered().title(title)),
             area,
         );
+    }
+}
+
+fn copy_to_clipboard(text: &str) -> String {
+    match execute!(stdout(), CopyToClipboard::to_clipboard_from(text)) {
+        Ok(()) => "Copied to clipboard".into(),
+        Err(error) => format!("Could not copy: {error}"),
     }
 }
 

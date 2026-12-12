@@ -2,6 +2,7 @@ use crate::resources::Skill;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
+    Copy,
     Fork,
     Help,
     History,
@@ -14,7 +15,8 @@ pub enum Builtin {
 }
 
 impl Builtin {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
+        Self::Copy,
         Self::Fork,
         Self::Help,
         Self::History,
@@ -28,6 +30,7 @@ impl Builtin {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Copy => "/copy",
             Self::Fork => "/fork",
             Self::Help => "/help",
             Self::History => "/history",
@@ -42,6 +45,7 @@ impl Builtin {
 
     fn description(self) -> &'static str {
         match self {
+            Self::Copy => "Copy the last assistant message to the clipboard",
             Self::Fork => "Copy this chat into a new session",
             Self::Help => "Show keyboard shortcuts",
             Self::History => "Rewind the chat and edit an earlier prompt",
