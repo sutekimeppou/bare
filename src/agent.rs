@@ -49,6 +49,7 @@ pub enum Event {
     Entry(Entry),
     Mcp(std::collections::BTreeMap<String, mcp::Monitor>),
     McpAuth(Option<String>, String),
+    McpAuthUrl(String),
     Skills(Vec<Skill>),
     Models(Vec<Model>),
     MessageStarted(Option<MessagePhase>),
@@ -184,6 +185,7 @@ impl Agent {
                         .await
                 }
                 Command::McpAuth(name, action) => {
+                    let events = self.events.clone();
                     let message = match action {
                         AuthAction::Cancel => {
                             if let Some((_, task)) = login.take() {
@@ -193,14 +195,16 @@ impl Agent {
                             "Sign-in cancelled".into()
                         }
                         _ if login.is_some() => "Another sign-in is in progress".into(),
-                        AuthAction::Login => match self.mcp.login(&name, |url| {
-                            open::that_detached(url).context("Could not open browser")
+                        AuthAction::Login => match self.mcp.login(&name, move |url| {
+                            events
+                                .send(Event::McpAuthUrl(url.to_owned()))
+                                .map_err(|_| anyhow::anyhow!("The interface closed"))
                         }) {
                             Ok(flow) => {
                                 let task =
                                     tokio_util::task::AbortOnDropHandle::new(tokio::spawn(flow));
                                 login = Some((name.clone(), task));
-                                format!("Finish signing in to {name} in your browser")
+                                format!("Preparing sign-in for {name}")
                             }
                             Err(error) => format!("{name} sign-in failed: {error}"),
                         },

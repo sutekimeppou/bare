@@ -15,6 +15,8 @@ pub(super) enum Action {
     Open(String),
     Manage(String, mcp::Action),
     Auth(String, mcp::AuthAction),
+    OpenAuthUrl,
+    CopyAuthUrl,
     Inspect(String),
     None,
 }
@@ -38,6 +40,7 @@ pub(super) struct Server {
 #[derive(Default)]
 pub(super) struct Picker {
     pub signing_in: Option<String>,
+    pub auth_url: Option<String>,
     pub draft: Option<Composer>,
     pub monitors: BTreeMap<String, mcp::Monitor>,
     pub servers: BTreeMap<String, Server>,
@@ -101,11 +104,18 @@ impl Picker {
         let mut rows = Vec::new();
         if let Some((name, server, rest)) = self.selected(argument) {
             if self.signing_in.as_deref() == Some(name) {
-                return vec![row(
+                rows.push(row("open", "Open sign-in URL", Action::OpenAuthUrl));
+                rows.push(row("copy", "Copy sign-in URL", Action::CopyAuthUrl));
+                rows.push(row(
                     "cancel",
                     "Cancel sign-in",
                     Action::Auth(name.to_owned(), mcp::AuthAction::Cancel),
-                )];
+                ));
+                rows.retain(|item| item.label.starts_with(rest));
+                if rows.is_empty() {
+                    rows.push(row("No matches", "", Action::None));
+                }
+                return rows;
             }
             let monitor = &self.monitors[name];
             let auth = |action| Action::Auth(name.to_owned(), action);
@@ -300,6 +310,16 @@ impl View {
         true
     }
 
+    pub(super) fn open_auth_url(&mut self) {
+        self.flash = Some(match self.picker.auth_url.as_deref() {
+            None => "Preparing sign-in URL".into(),
+            Some(url) => match open::that_detached(url) {
+                Ok(()) => "Complete sign-in in your browser".into(),
+                Err(_) => "Could not open browser. Copy the sign-in URL instead".into(),
+            },
+        });
+    }
+
     pub(super) fn pick(&mut self, action: Action, key: KeyCode) -> Result<()> {
         match action {
             Action::Complete(mut text, accepts_arguments) => {
@@ -331,11 +351,28 @@ impl View {
                     self.status = Status::Working(Some("Rewinding"));
                 }
             }
+            Action::OpenAuthUrl if key == KeyCode::Enter => self.open_auth_url(),
+            Action::CopyAuthUrl if key == KeyCode::Enter => {
+                self.flash = Some(match self.picker.auth_url.as_deref() {
+                    Some(url) => super::copy_to_clipboard(url),
+                    None => "Preparing sign-in URL".into(),
+                });
+            }
             action @ (Action::Auth(..) | Action::Manage(..)) if key == KeyCode::Enter => {
                 if self.status.is_working() {
                     self.flash = Some("Wait for the current turn to finish".into());
                 } else {
                     let command = match action {
+                        Action::Auth(name, mcp::AuthAction::Login) => {
+                            self.picker.signing_in = Some(name.clone());
+                            self.command_index = 0;
+                            self.composer = Composer::default();
+                            self.composer.insert_str(format!("/mcp {name} "));
+                            self.commands
+                                .send(Command::McpAuth(name, mcp::AuthAction::Login))
+                                .context("The agent stopped")?;
+                            return Ok(());
+                        }
                         Action::Auth(name, action) => Command::McpAuth(name, action),
                         Action::Manage(name, action) => Command::Mcp(name, action),
                         _ => unreachable!(),

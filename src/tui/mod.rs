@@ -1118,7 +1118,17 @@ impl View {
 
     fn on_agent(&mut self, event: agent::Event, output: &mut impl io::Write) -> Result<()> {
         match event {
+            agent::Event::McpAuthUrl(url) => {
+                self.picker.auth_url = Some(url);
+                self.open_auth_url();
+            }
             agent::Event::McpAuth(name, message) => {
+                if name.is_none() {
+                    self.picker.auth_url = None;
+                    if self.in_picker(Builtin::Mcp) {
+                        self.command_index = 0;
+                    }
+                }
                 self.picker.signing_in = name;
                 self.flash = Some(prompt_preview(&message, 256));
             }
@@ -1237,6 +1247,7 @@ impl View {
                         self.commands.clone(),
                     );
                     view.command_items = menu_items(chat.skills);
+                    view.picker.auth_url = self.picker.auth_url.take();
                     view.picker.signing_in = self.picker.signing_in.take();
                     view.picker.monitors = std::mem::take(&mut self.picker.monitors);
                     view.clipboard = self.clipboard.take();
