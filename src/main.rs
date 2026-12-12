@@ -110,12 +110,7 @@ async fn main() -> Result<()> {
     let session = match args.resume {
         Some(id) => Session::open(&root, id, args.model)?,
         None => {
-            let model = args.model.unwrap_or_else(|| {
-                models
-                    .first()
-                    .map_or(openai::DEFAULT_MODEL, |model| model.slug.as_str())
-                    .to_owned()
-            });
+            let model = args.model.unwrap_or_else(|| openai::default_model(&models));
             Session::create(&root, std::env::current_dir()?, model)?
         }
     };

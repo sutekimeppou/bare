@@ -16,7 +16,7 @@ use crate::config::ModelSettings;
 use crate::session::{SessionInfo, read_json, write_json};
 
 pub const PROVIDER: &str = "openai";
-pub const DEFAULT_MODEL: &str = "gpt-6.2-sol";
+const DEFAULT_MODEL: &str = "gpt-6.2-sol";
 
 const API: &str = "https://api.openai.com/v1";
 const CATALOG_MAX_AGE: Duration = Duration::from_secs(60 * 60);
@@ -49,6 +49,13 @@ pub struct Model {
     pub context_window: Option<u64>,
     pub supported_reasoning_levels: Option<Vec<ReasoningLevel>>,
     visibility: Option<String>,
+}
+
+pub fn default_model(models: &[Model]) -> String {
+    models
+        .first()
+        .map_or(DEFAULT_MODEL, |model| model.slug.as_str())
+        .to_owned()
 }
 
 #[derive(Deserialize, Serialize)]

@@ -213,7 +213,7 @@ pub struct View {
     effort: Option<String>,
     models: Vec<Model>,
     model_pending: bool,
-    resuming: bool,
+    switching_chat: bool,
     saved_chats: Option<Vec<SavedChat>>,
     resume_results: Vec<Completion<'static>>,
     saved_chats_load: Option<JoinHandle<Result<ChatScan>>>,
@@ -273,7 +273,7 @@ impl View {
             effort,
             models,
             model_pending: false,
-            resuming: false,
+            switching_chat: false,
             saved_chats: None,
             resume_results: Vec::new(),
             saved_chats_load: None,
@@ -360,7 +360,7 @@ impl View {
                             (Event::Mouse(event), smooth_scroll.row_at_pixel(pixel_y))
                         }
                         InputEvent::Wheel(wheel) => {
-                            if !self.selecting && self.overlay.is_none() && !self.resuming {
+                            if !self.selecting && self.overlay.is_none() && !self.switching_chat {
                                 let was_animating = smooth_scroll.is_animating();
                                 if let Some((row, at_bottom)) = smooth_scroll.wheel(wheel, self.max_scroll) {
                                     let top = (!at_bottom).then_some(row);
@@ -383,8 +383,8 @@ impl View {
                     };
                     let wheel = matches!(&event, Event::Mouse(mouse) if matches!(
                         mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                    )) && !self.selecting && self.overlay.is_none() && !self.resuming;
-                    let selection_enabled = self.overlay.is_none() && !self.resuming;
+                    )) && !self.selecting && self.overlay.is_none() && !self.switching_chat;
+                    let selection_enabled = self.overlay.is_none() && !self.switching_chat;
                     let dragging = selection_enabled && self.selecting && matches!(
                         &event, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Drag(MouseButton::Left)
                     );
@@ -547,12 +547,12 @@ impl View {
         let keep_running = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key)?,
             Event::Paste(text)
-                if self.overlay.is_none() && !self.resuming && self.recall_load.is_none() =>
+                if self.overlay.is_none() && !self.switching_chat && self.recall_load.is_none() =>
             {
                 self.paste_text(&text);
                 true
             }
-            Event::Mouse(event) if self.overlay.is_none() && !self.resuming => {
+            Event::Mouse(event) if self.overlay.is_none() && !self.switching_chat => {
                 self.mouse(event, row_at_pointer, smooth_scroll);
                 true
             }
@@ -824,7 +824,7 @@ impl View {
         if key.code == KeyCode::F(10) {
             return Ok(false);
         }
-        if self.resuming || (key.code == KeyCode::Esc && key.kind == KeyEventKind::Repeat) {
+        if self.switching_chat || (key.code == KeyCode::Esc && key.kind == KeyEventKind::Repeat) {
             return Ok(true);
         }
 
@@ -929,10 +929,10 @@ impl View {
                 self.command_index = 0;
             } else if !prompt.images.is_empty() || argument.contains(char::is_whitespace) {
                 self.flash = Some(format!("{name} takes one argument"));
+            } else if command == Builtin::Resume {
+                self.switch_chat(Some(argument))?;
             } else if self.model_pending || !self.pending_efforts.is_empty() {
                 self.flash = Some("Wait for the pending settings change".into());
-            } else if command == Builtin::Resume {
-                self.resume(argument)?;
             } else {
                 self.change_settings(command, argument)?;
             }
@@ -940,6 +940,7 @@ impl View {
         }
 
         match Builtin::from_input(text) {
+            Some(Builtin::New) => return self.switch_chat(None),
             Some(Builtin::Fork) if self.status.is_working() => {
                 self.flash = Some("Wait for the current turn to finish before forking".into());
                 return Ok(());
@@ -963,26 +964,36 @@ impl View {
         Ok(())
     }
 
-    fn resume(&mut self, argument: &str) -> Result<()> {
+    fn switch_chat(&mut self, argument: Option<&str>) -> Result<()> {
         if self.status.is_working() {
-            self.flash =
-                Some("Wait for the current turn to finish before resuming another chat".into());
+            self.flash = Some("Wait for the current turn to finish before switching chats".into());
             return Ok(());
         }
-        let Ok(id) = Uuid::parse_str(argument) else {
-            self.flash = Some("No saved chat matches".into());
+        if self.model_pending || !self.pending_efforts.is_empty() {
+            self.flash = Some("Wait for the pending settings change".into());
             return Ok(());
+        }
+        let id = match argument.map(Uuid::parse_str).transpose() {
+            Ok(id) => id,
+            Err(_) => {
+                self.flash = Some("No saved chat matches".into());
+                return Ok(());
+            }
         };
         self.clear_composer();
-        if id == self.info.id {
+        if id == Some(self.info.id) {
             return Ok(());
         }
 
         self.commands
-            .send(Command::Resume(id))
+            .send(Command::SwitchChat(id))
             .context("The agent stopped")?;
-        self.resuming = true;
-        self.status = Status::Working(Some("Resuming"));
+        self.switching_chat = true;
+        self.status = Status::Working(Some(if id.is_some() {
+            "Resuming"
+        } else {
+            "Starting chat"
+        }));
         Ok(())
     }
 
@@ -1168,25 +1179,25 @@ impl View {
                 self.info.id = id;
                 self.top = None;
             }
-            agent::Event::ResumeResult(result) => match *result {
-                Ok(resumed) => {
+            agent::Event::ChatResult(result) => match *result {
+                Ok(chat) => {
                     let mut view = Self::new(
-                        resumed.info,
+                        chat.info,
                         self.root.clone(),
-                        resumed.history,
-                        resumed.effort,
-                        resumed.usage,
+                        chat.history,
+                        chat.effort,
+                        chat.usage,
                         std::mem::take(&mut self.models),
                         self.commands.clone(),
                     );
-                    view.command_items = menu_items(resumed.skills);
+                    view.command_items = menu_items(chat.skills);
                     view.clipboard = self.clipboard.take();
                     *self = view;
                 }
                 Err(error) => {
-                    self.resuming = false;
+                    self.switching_chat = false;
                     self.status = Status::Idle;
-                    self.flash = Some(format!("Could not resume chat: {error:#}"));
+                    self.flash = Some(format!("Could not open chat: {error:#}"));
                 }
             },
             agent::Event::Rewound(rewound) => {
@@ -1607,7 +1618,7 @@ impl View {
             chat,
             self.scroll_target(),
             self.max_scroll,
-            self.max_scroll > 0 && self.overlay.is_none() && !self.resuming,
+            self.max_scroll > 0 && self.overlay.is_none() && !self.switching_chat,
             changed_from,
         )?;
         self.scroll = row;

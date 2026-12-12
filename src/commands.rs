@@ -8,18 +8,20 @@ pub enum Builtin {
     Latest,
     Model,
     Effort,
+    New,
     Resume,
     Session,
 }
 
 impl Builtin {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Fork,
         Self::Help,
         Self::History,
         Self::Latest,
         Self::Model,
         Self::Effort,
+        Self::New,
         Self::Resume,
         Self::Session,
     ];
@@ -32,6 +34,7 @@ impl Builtin {
             Self::Latest => "/latest",
             Self::Model => "/model",
             Self::Effort => "/effort",
+            Self::New => "/new",
             Self::Resume => "/resume",
             Self::Session => "/session",
         }
@@ -45,6 +48,7 @@ impl Builtin {
             Self::Latest => "Jump to the latest turn",
             Self::Model => "Change model for this chat",
             Self::Effort => "Change reasoning effort for this model",
+            Self::New => "Start a new chat",
             Self::Resume => "Resume a saved chat",
             Self::Session => "Show session details and token totals",
         }

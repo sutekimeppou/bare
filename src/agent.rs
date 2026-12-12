@@ -39,7 +39,7 @@ pub enum Command {
     SetModel(String),
     SetEffort(String),
     Fork,
-    Resume(Uuid),
+    SwitchChat(Option<Uuid>),
     Rewind(usize),
 }
 
@@ -59,12 +59,12 @@ pub enum Event {
     SettingsError(String),
     MetricsError(String),
     Forked(Uuid),
-    ResumeResult(Box<Result<Resumed>>),
+    ChatResult(Box<Result<OpenedChat>>),
     Rewound(Rewound),
     Finished(Outcome),
 }
 
-pub struct Resumed {
+pub struct OpenedChat {
     pub info: SessionInfo,
     pub history: Vec<Entry>,
     pub usage: SessionUsage,
@@ -170,9 +170,9 @@ impl Agent {
                     self.session.release();
                     continue;
                 }
-                Command::Resume(id) => {
-                    let result = self.resume(id).await;
-                    self.emit(Event::ResumeResult(Box::new(result)));
+                Command::SwitchChat(id) => {
+                    let result = self.switch_chat(id).await;
+                    self.emit(Event::ChatResult(Box::new(result)));
                     continue;
                 }
                 Command::Fork => self.fork().map(|()| Outcome::Done),
@@ -296,8 +296,15 @@ impl Agent {
         })
     }
 
-    async fn resume(&mut self, id: Uuid) -> Result<Resumed> {
-        let mut session = Session::open(&self.root, id, None)?;
+    async fn switch_chat(&mut self, id: Option<Uuid>) -> Result<OpenedChat> {
+        let mut session = match id {
+            Some(id) => Session::open(&self.root, id, None)?,
+            None => {
+                let (models, _) = self.openai.cached_models();
+                let model = crate::openai::default_model(&models);
+                Session::create(&self.root, self.session.info.cwd.clone(), model)?
+            }
+        };
         let info = session.info.clone();
         ensure!(
             info.cwd.is_dir(),
@@ -323,7 +330,7 @@ impl Agent {
         self.system_prompt = system_prompt;
         self.usage = usage.clone();
         self.python_store = crate::session::python_store(&history);
-        Ok(Resumed {
+        Ok(OpenedChat {
             info,
             history,
             usage,
