@@ -1,0 +1,621 @@
+use super::*;
+impl View {
+    #[must_use]
+    pub fn new(
+        chat: agent::OpenedChat,
+        root: PathBuf,
+        models: Vec<Model>,
+        commands: UnboundedSender<Command>,
+    ) -> Self {
+        let agent::OpenedChat {
+            persisted,
+            info,
+            history,
+            effort,
+            usage,
+            skills,
+        } = chat;
+        let prompt_entries = prompt_entries(&history);
+        Self {
+            persisted,
+            info,
+            root,
+            effort,
+            models,
+            model_pending: false,
+            switching_chat: false,
+            picker: picker::Picker::default(),
+            saved_chats: None,
+            resume_results: Vec::new(),
+            saved_chats_load: false,
+            pending_efforts: VecDeque::new(),
+            history,
+            prompt_entries,
+            usage,
+            commands,
+            draft: String::new(),
+            draft_phase: None,
+            composer: Composer::default(),
+            recalled: None,
+            image_request: None,
+            unsent: None,
+            status: Status::Idle,
+            flash: None,
+            cancel: None,
+            steering: Steering::default(),
+            overlay: None,
+            last_escape: None,
+            command_items: menu_items(skills),
+            command_index: 0,
+            command_menu_hidden: false,
+            drag: None,
+            selecting: false,
+            pressed_tool: None,
+            expanded_tools: HashSet::new(),
+            collapsed_work: HashSet::new(),
+            timeline: Timeline::default(),
+            dirty_chat: true,
+            dirty_draft: false,
+            draft_start: ChatPosition::default(),
+            work_blocks: Vec::new(),
+            work_started: None,
+            work_seconds: 0,
+            relayout_from: None,
+            chat: Rect::default(),
+            top: None,
+            scroll: 0,
+            max_scroll: 0,
+            page: 1,
+        }
+    }
+
+    fn handle_input(
+        &mut self,
+        input: InputEvent,
+        terminal: &mut Screen,
+        smooth_scroll: &mut SmoothScroll,
+        scroll_animation: &mut tokio::time::Interval,
+        dirty: &mut bool,
+    ) -> Result<bool> {
+        let (event, row_at_pointer) = match input {
+            InputEvent::Terminal(event) => (event, None),
+            InputEvent::Mouse { event, pixel_y } => {
+                (Event::Mouse(event), smooth_scroll.row_at_pixel(pixel_y))
+            }
+            InputEvent::Wheel(wheel) => {
+                if !self.selecting && self.overlay.is_none() && !self.switching_chat {
+                    let was_animating = smooth_scroll.is_animating();
+                    if let Some((row, at_bottom)) = smooth_scroll.wheel(wheel, self.max_scroll) {
+                        let top = (!at_bottom).then_some(row);
+                        *dirty |= self.top.is_some() != top.is_some();
+                        self.top = top;
+                        if !smooth_scroll.is_animating() {
+                            self.scroll_frame(terminal, smooth_scroll)?;
+                        } else if !was_animating {
+                            scroll_animation.reset();
+                        }
+                    }
+                }
+                return Ok(true);
+            }
+        };
+        let immediate = match &event {
+            Event::Key(key) => key.kind != KeyEventKind::Release,
+            Event::Paste(_) | Event::Resize(_, _) => true,
+            _ => false,
+        };
+        let wheel = matches!(&event, Event::Mouse(mouse) if matches!(
+            mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        )) && !self.selecting
+            && self.overlay.is_none()
+            && !self.switching_chat;
+        let selection_enabled = self.overlay.is_none() && !self.switching_chat;
+        let dragging = selection_enabled
+            && self.selecting
+            && matches!(
+                &event, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Drag(MouseButton::Left)
+            );
+        let changes_selection = dragging
+            || (selection_enabled
+                && matches!(
+                    &event, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                ));
+        let previous_selection = if changes_selection {
+            self.drag.as_ref().and_then(Drag::range)
+        } else {
+            None
+        };
+        match &event {
+            Event::Resize(_, _) => smooth_scroll.resize(),
+            Event::Mouse(mouse)
+                if smooth_scroll.is_animating()
+                    && matches!(
+                        mouse.kind,
+                        MouseEventKind::Down(MouseButton::Left)
+                            | MouseEventKind::Up(MouseButton::Left)
+                            | MouseEventKind::Drag(MouseButton::Left)
+                    ) =>
+            {
+                // Stop eased scrolling without moving the content under the pointer.
+                let top = smooth_scroll.hold_position().unwrap_or(self.scroll);
+                self.set_scroll_target(top);
+                *dirty = true;
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                    || (key.code == KeyCode::End && key.modifiers == KeyModifiers::CONTROL)
+                {
+                    smooth_scroll.reset_motion();
+                } else {
+                    smooth_scroll.cancel_animation();
+                }
+            }
+            _ => {}
+        }
+        let previous_top = self.top;
+        if !self.on_input(event, row_at_pointer, smooth_scroll)? {
+            return Ok(false);
+        }
+        if changes_selection {
+            self.selection_frame(terminal, previous_selection.as_ref())?;
+        }
+        if wheel {
+            let was_animating = smooth_scroll.is_animating();
+            smooth_scroll.animate_to(self.scroll_target());
+            if !was_animating && smooth_scroll.is_animating() {
+                scroll_animation.reset();
+            }
+        }
+        if immediate {
+            terminal.draw(|frame, links, output| self.draw(frame, links, smooth_scroll, output))?;
+            *dirty = false;
+        } else if !dragging && !wheel
+            || (previous_top != self.top
+                && (!smooth_scroll.is_animating() || previous_top.is_some() != self.top.is_some()))
+        {
+            *dirty = true;
+        }
+        Ok(true)
+    }
+
+    pub(super) async fn run(
+        &mut self,
+        terminal: &mut Screen,
+        mut events: UnboundedReceiver<agent::Event>,
+        program_resume: Option<&ProgramResume>,
+        smooth_scroll: &mut SmoothScroll,
+        mut input: Input,
+    ) -> Result<Exit> {
+        let mut hangup = signal(SignalKind::hangup())?;
+        let mut terminal_check = tokio::time::interval(Duration::from_millis(250));
+        terminal_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut redraw = tokio::time::interval(Duration::from_millis(33));
+        redraw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut selection_scroll = tokio::time::interval(Duration::from_millis(50));
+        selection_scroll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut scroll_animation = tokio::time::interval(FRAME_INTERVAL);
+        scroll_animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut dirty = true;
+        let mut reported = None;
+
+        if self.persisted
+            && let Some(program_resume) = program_resume
+        {
+            program_resume.report(terminal.backend(), &self.info, &self.root);
+        }
+
+        loop {
+            if reported.as_ref() != Some(&self.status) {
+                self.status.write_to(terminal.backend())?;
+                reported = Some(self.status.clone());
+            }
+            let selection_step = self.selection_scroll_step();
+            tokio::select! {
+                _ = hangup.recv() => return Ok(Exit::Disconnected),
+                _ = terminal_check.tick() => {
+                    if let Some(started) = self.work_started
+                        && self.draft_phase != Some(MessagePhase::FinalAnswer)
+                        && (self.draft.is_empty() || self.draft_phase == Some(MessagePhase::Commentary))
+                        && started.elapsed().as_secs() != self.work_seconds
+                    {
+                        self.work_seconds = started.elapsed().as_secs();
+                        self.relayout_trailing_work();
+                        self.dirty_draft |= self.draft_phase == Some(MessagePhase::Commentary);
+                        dirty |= self.relayout_from.is_some() || self.dirty_draft;
+                    }
+                    // A pane can disappear without delivering SIGHUP or a Crossterm event.
+                    if terminal_disconnected()? {
+                        return Ok(Exit::Disconnected);
+                    }
+                }
+                event = input.next() => {
+                    let Some(input) = event? else { return Ok(Exit::Disconnected) };
+                    if !self.handle_input(input, terminal, smooth_scroll, &mut scroll_animation, &mut dirty)? {
+                        return Ok(Exit::Quit);
+                    }
+                }
+                event = events.recv() => {
+                    let previous_id = self.persisted.then_some(self.info.id);
+                    self.on_agent(event.context("The agent stopped unexpectedly")?, terminal.backend())?;
+                    if self.persisted.then_some(self.info.id) != previous_id
+                        && let Some(program_resume) = program_resume
+                    {
+                        if self.persisted {
+                            program_resume.report(terminal.backend(), &self.info, &self.root);
+                        } else {
+                            program_resume.clear(terminal.backend());
+                        }
+                    }
+                    dirty = true;
+                }
+                _ = selection_scroll.tick(), if selection_step.is_some() => {
+                    let (top, row, column) = selection_step.expect("guarded selection step");
+                    self.set_scroll_target(top);
+                    self.extend_selection(row, column);
+                    terminal.draw(|frame, links, output| self.draw(frame, links, smooth_scroll, output))?;
+                    dirty = false;
+                }
+                _ = scroll_animation.tick(), if smooth_scroll.is_animating() => {
+                    self.scroll_frame(terminal, smooth_scroll)?;
+                }
+                _ = redraw.tick(), if dirty => {
+                    terminal.draw(|frame, links, output| self.draw(frame, links, smooth_scroll, output))?;
+                    dirty = false;
+                }
+            }
+        }
+    }
+
+    fn scroll_frame(
+        &mut self,
+        terminal: &mut Screen,
+        smooth_scroll: &mut SmoothScroll,
+    ) -> io::Result<()> {
+        let Some(step) = smooth_scroll.next_step() else {
+            return Ok(());
+        };
+        let row = step.row;
+        terminal.scroll(
+            self.chat,
+            self.scroll,
+            row,
+            |output| smooth_scroll.apply_step(output, step),
+            |buffer, links, area, first| self.draw_chat(buffer, links, area, first),
+        )?;
+        self.scroll = row;
+        Ok(())
+    }
+
+    fn selection_frame(
+        &self,
+        terminal: &mut Screen,
+        before: Option<&Range<usize>>,
+    ) -> io::Result<()> {
+        let after = self.drag.as_ref().and_then(Drag::range);
+        let chat = self.chat;
+        if chat.is_empty() || before == after.as_ref() {
+            return Ok(());
+        }
+
+        let first = self.scroll;
+        let mut changed = self
+            .timeline
+            .rows
+            .iter()
+            .skip(first)
+            .take(usize::from(chat.height))
+            .enumerate()
+            .filter(|(_, row)| row.selection_changed(before, after.as_ref()));
+        let Some((start, _)) = changed.next() else {
+            return Ok(());
+        };
+        let end = changed.next_back().map_or(start, |(row, _)| row);
+        let area = Rect::new(
+            chat.x,
+            chat.y + super::cell(start),
+            chat.width,
+            super::cell(end - start + 1),
+        );
+        terminal.redraw_rows(area, |buffer, links| {
+            self.draw_chat(buffer, links, area, first + start);
+        })
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        frame: &mut Frame,
+        links: &mut Links,
+        smooth_scroll: &mut SmoothScroll,
+        output: &mut impl io::Write,
+    ) -> io::Result<Option<Position>> {
+        let area = frame.area();
+        let input_height = self.composer.height(area.width);
+        let separator = u16::from(area.height >= input_height + 3);
+        let pending = self
+            .steering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Without a steer, the separator is a trailing transcript row. It
+        // scrolls out with the latest messages without resizing the region.
+        let gap = if pending.is_empty() { 0 } else { separator };
+        let trailing_gap = usize::from(separator - gap);
+        let matches = self.command_matches();
+        let menu_height = area
+            .height
+            .saturating_sub(input_height + separator + 2)
+            .min(super::cell(matches.len().min(6)));
+        let steering_height = area
+            .height
+            .saturating_sub(input_height + gap + menu_height + 2)
+            .min(super::cell(pending.len().min(3)));
+        let [chat, _, steering, input, menu, footer] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(gap),
+            Constraint::Length(steering_height),
+            Constraint::Length(input_height),
+            Constraint::Length(menu_height),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        for (index, prompt) in pending
+            .iter()
+            .take(usize::from(steering_height))
+            .enumerate()
+        {
+            let row = Rect::new(
+                steering.x,
+                steering.y + super::cell(index),
+                steering.width,
+                1,
+            );
+            let preview = clean(prompt.text.lines().next().unwrap_or_default());
+            frame.render_widget(Line::from(format!("Steering: {preview}")).dim(), row);
+        }
+        drop(pending);
+        self.draw_command_menu(frame, menu, &matches);
+
+        let rebuild = self.dirty_chat || chat.width != self.chat.width;
+        let mut changed_from = None;
+        if rebuild {
+            self.timeline = Timeline::default();
+            self.work_blocks.clear();
+            self.relayout_from = None;
+            self.draft_start = ChatPosition::default();
+            self.update_chat(chat.width.into());
+            self.dirty_chat = false;
+            changed_from = Some(0);
+        } else if self.relayout_from.is_some() || self.draft_start.entry != self.history.len() {
+            changed_from = Some(self.update_chat(chat.width.into()));
+        }
+        if self.dirty_draft {
+            changed_from = Some(
+                changed_from.map_or(self.draft_start.rows, |row| row.min(self.draft_start.rows)),
+            );
+            self.render_draft(chat.width.into());
+            self.dirty_draft = false;
+        }
+        self.chat = chat;
+        self.max_scroll = self
+            .timeline
+            .rows
+            .len()
+            .saturating_add(trailing_gap)
+            .saturating_sub(usize::from(chat.height));
+        self.page = usize::from(chat.height.saturating_sub(1).max(1));
+        let (row, retained) = smooth_scroll.prepare(
+            output,
+            chat,
+            self.scroll_target(),
+            self.max_scroll,
+            self.max_scroll > 0 && self.overlay.is_none() && !self.switching_chat,
+            changed_from,
+        )?;
+        self.scroll = row;
+        if let Some(retained) = retained {
+            retained.refresh(output, |output, area, first| {
+                paint_retained_row(output, area, |buffer, links| {
+                    self.draw_chat(buffer, links, area, first);
+                })
+            })?;
+        }
+
+        self.draw_chat(frame.buffer_mut(), links, chat, self.scroll);
+        let cursor = self.composer.draw(frame, input, self.overlay.is_none());
+        draw_footer(frame, footer, self.status_line(), &self.status);
+        if let Some(overlay) = self.overlay {
+            self.draw_overlay(frame, links, chat, overlay);
+        }
+        Ok(cursor)
+    }
+
+    fn draw_chat(&self, buffer: &mut Buffer, links: &mut Links, area: Rect, first: usize) {
+        if area.is_empty() {
+            return;
+        }
+
+        let selection = self.drag.as_ref().and_then(Drag::range);
+        for (y, row) in (area.top()..area.bottom()).zip(self.timeline.rows.iter().skip(first)) {
+            let start = buffer.index_of(area.x, y);
+            let row_links = &mut links[start..start + usize::from(area.width)];
+            row.draw(
+                buffer,
+                Rect::new(area.x, y, area.width, 1),
+                row_links,
+                &self.timeline.copied,
+                selection.as_ref(),
+            );
+        }
+    }
+
+    fn draw_command_menu(&self, frame: &mut Frame, area: Rect, items: &[Completion]) {
+        if area.is_empty() {
+            return;
+        }
+        let visible = usize::from(area.height);
+        let selected = self.command_index.min(items.len().saturating_sub(1));
+        let start = (selected + 1).saturating_sub(visible);
+        let name_width = if self
+            .command_prefix()
+            .is_some_and(|prefix| prefix.contains(char::is_whitespace))
+        {
+            items.iter().map(|item| item.label.len()).max()
+        } else {
+            self.command_items.iter().map(CommandItem::name_width).max()
+        }
+        .unwrap_or(0)
+        .min(usize::from(area.width) / 2);
+
+        for (index, item) in items.iter().skip(start).take(visible).enumerate() {
+            let row = Rect::new(area.x, area.y + super::cell(index), area.width, 1);
+            if index + start == selected {
+                frame.buffer_mut().set_style(
+                    row,
+                    Style::default().fg(Color::White).bg(HIGHLIGHT_BACKGROUND),
+                );
+            }
+
+            if let Some(detail) = &item.detail {
+                let size = Line::from(detail.as_str()).dim().right_aligned();
+                let [name, detail] = Layout::horizontal([
+                    Constraint::Fill(1),
+                    Constraint::Length(super::cell(size.width())),
+                ])
+                .spacing(2)
+                .areas(row);
+                frame.render_widget(Line::from(item.label.as_str()), name);
+                frame.render_widget(size, detail);
+                continue;
+            }
+
+            let name = format!("{:<name_width$.name_width$}  ", item.label);
+            let description = clean(&item.description).dim();
+            frame.render_widget(Line::from(vec![name.into(), description]), row);
+        }
+    }
+
+    fn status_line(&self) -> String {
+        let effort = self.selected_effort();
+        let input = (self.usage.model == self.info.model && self.usage.last_input > 0)
+            .then_some(self.usage.last_input);
+        let context_window = self
+            .current_model()
+            .and_then(|model| model.context_window)
+            .filter(|limit| *limit > 0);
+        let context = match (input, context_window) {
+            (Some(input), Some(limit)) => {
+                let percent = bare_proto::percent(input, limit);
+                format!("{percent}%/{}", tokens(limit))
+            }
+            (None, Some(limit)) => format!("?/{}", tokens(limit)),
+            (Some(input), None) => format!("{} context", tokens(input)),
+            (None, None) => "context pending".into(),
+        };
+        let mut parts = vec![self.info.model.clone(), effort.into(), context];
+        if let Some(flash) = &self.flash {
+            parts.push(flash.clone());
+        }
+        if self.top.is_some() {
+            parts.push("Ctrl+End latest".into());
+        }
+        clean(&parts.join(" "))
+    }
+
+    fn draw_overlay(&self, frame: &mut Frame, links: &mut Links, chat: Rect, overlay: Overlay) {
+        if chat.height < 3 || chat.width < 4 {
+            return;
+        }
+        let width = chat.width.min(76);
+        let max_rows = usize::from(chat.height - 2).min(14);
+        let (title, rows) = match overlay {
+            Overlay::Help => (
+                " Keys ",
+                vec![
+                    Line::from("Enter send    Shift+Enter / Ctrl+J newline"),
+                    Line::from("Esc stop    F10 quit"),
+                    Line::from("Ctrl+C clear draft or quit if empty"),
+                    Line::from("Drag to copy chat text"),
+                    Line::from("Use terminal shortcuts to open web links and paste text"),
+                    Line::from("Ctrl+V pastes from the host; drop an image file to attach"),
+                    Line::from("Page Up / Down scroll    Ctrl+End latest    Up / Down recall"),
+                    Line::from("/ opens the command menu    Shift+Tab cycles reasoning effort"),
+                ],
+            ),
+            Overlay::Session => {
+                let usage = &self.usage;
+                let mut rows = vec![
+                    Line::from(self.info.id.to_string()),
+                    Line::from(clean(&self.info.cwd.display().to_string())),
+                    Line::from(format!(
+                        "{} input, {} output tokens",
+                        usage.total_input, usage.total_output
+                    )),
+                ];
+                let reported = usage.cache_reported_input;
+                if reported > 0 {
+                    let cached = usage.total_cached;
+                    let fresh = reported.saturating_sub(cached);
+                    let percent = bare_proto::percent(cached, reported);
+                    rows.push(Line::from(format!(
+                        "{cached} cached ({percent}%), {fresh} fresh"
+                    )));
+                    if reported < usage.total_input {
+                        rows.push(Line::from(format!(
+                            "Cache data available for {reported} input tokens"
+                        )));
+                    }
+                } else if usage.total_input > 0 {
+                    rows.push(Line::from("Cache data unavailable"));
+                }
+                (" Session ", rows)
+            }
+        };
+        let height = (super::cell(rows.len().min(max_rows)) + 2).min(chat.height);
+        let area = Rect::new(
+            chat.x + (chat.width - width) / 2,
+            chat.y + (chat.height - height) / 2,
+            width,
+            height,
+        );
+        for y in area.top()..area.bottom() {
+            let start = frame.buffer_mut().index_of(area.x, y);
+            links[start..start + usize::from(area.width)].fill(None);
+        }
+
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(Text::from(rows)).block(Block::bordered().title(title)),
+            area,
+        );
+    }
+}
+
+fn tokens(count: u64) -> String {
+    if count < 1000 {
+        count.to_string()
+    } else if count.is_multiple_of(1000) {
+        format!("{}k", count / 1000)
+    } else {
+        {
+            let n = count.saturating_add(50) / 100;
+            format!("{}.{}k", n / 10, n % 10)
+        }
+    }
+}
+
+fn draw_footer(frame: &mut Frame, footer: Rect, details_text: String, status: &Status) {
+    let activity = match status {
+        Status::Working(Some(label)) => *label,
+        _ => "",
+    };
+    let activity = Line::from(activity).dim().right_aligned();
+    let [details, label] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(super::cell(activity.width())),
+    ])
+    .spacing(u16::from(activity.width() > 0))
+    .areas(footer);
+    frame.render_widget(Line::from(details_text).dim(), details);
+    frame.render_widget(activity, label);
+}
+// Matches arrive newest first. Insert each ancestor on first encounter so
+// activity in a fork moves its entire group up, without changing search results.

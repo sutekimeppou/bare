@@ -1,0 +1,22 @@
+[package]
+name = "bare-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+bare-auth.workspace = true
+bare-mcp.workspace = true
+bare-proto.workspace = true
+bare-runtime.workspace = true
+eventsource-stream.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+walkdir.workspace = true

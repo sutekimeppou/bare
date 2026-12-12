@@ -1,0 +1,22 @@
+[package]
+name = "bare-mcp"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bare-auth.workspace = true
+bare-proto.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+nix.workspace = true
+reqwest.workspace = true
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+open.workspace = true

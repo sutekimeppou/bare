@@ -1,0 +1,381 @@
+use super::{
+    Command, Composer, Context, DOUBLE_ESCAPE, Drag, Entry, Event, ImageSource, Instant, KeyCode,
+    KeyEvent, KeyEventKind, KeyModifiers, Link, MouseButton, MouseEvent, MouseEventKind, Path,
+    Prompt, Result, SmoothScroll, View, attachments, bail, clean, copy_to_clipboard,
+};
+impl View {
+    pub(super) fn on_input(
+        &mut self,
+        event: Event,
+        row_at_pointer: Option<usize>,
+        smooth_scroll: &mut SmoothScroll,
+    ) -> Result<bool> {
+        let before = self.command_prefix().map(str::to_owned);
+        let keep_running = match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key)?,
+            Event::Paste(text)
+                if self.overlay.is_none()
+                    && !self.switching_chat
+                    && self.image_request.is_none() =>
+            {
+                self.paste_text(&text);
+                true
+            }
+            Event::FocusLost => {
+                self.selecting = false;
+                true
+            }
+            Event::Mouse(event) if self.overlay.is_none() && !self.switching_chat => {
+                self.mouse(event, row_at_pointer, smooth_scroll);
+                true
+            }
+            _ => true,
+        };
+        if self.command_prefix() != before.as_deref() {
+            self.command_index = 0;
+            self.command_menu_hidden = false;
+            self.refresh_resume_results();
+            self.refresh_picker();
+        }
+        if self.resume_argument().is_some() {
+            if self.saved_chats.is_none() && !self.saved_chats_load {
+                self.commands
+                    .send(Command::ListChats)
+                    .context("The agent stopped")?;
+                self.saved_chats_load = true;
+            }
+        } else {
+            self.saved_chats = None;
+            self.resume_results.clear();
+        }
+        Ok(keep_running)
+    }
+
+    fn on_key(&mut self, key: KeyEvent) -> Result<bool> {
+        if key.code == KeyCode::F(10) {
+            return Ok(false);
+        }
+        if self.switching_chat || (key.code == KeyCode::Esc && key.kind == KeyEventKind::Repeat) {
+            return Ok(true);
+        }
+
+        let last_escape = self.last_escape.take();
+        if self.overlay.is_some() {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+                self.overlay = None;
+            }
+            return Ok(true);
+        }
+
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            if last_escape.is_some_and(|pressed| pressed.elapsed() <= DOUBLE_ESCAPE) {
+                if self.image_request.is_none() {
+                    self.picker.draft = Some(std::mem::take(&mut self.composer));
+                    self.composer.insert_str("/history ");
+                }
+                return Ok(true);
+            }
+            self.last_escape = Some(Instant::now());
+        }
+
+        if self.image_request.is_none() && self.command_key(key)? {
+            return Ok(true);
+        }
+
+        match (key.code, key.modifiers) {
+            (KeyCode::BackTab, KeyModifiers::NONE | KeyModifiers::SHIFT)
+            | (KeyCode::Tab, KeyModifiers::SHIFT) => self.cycle_effort()?,
+            (KeyCode::Esc, _) if self.drag.take().is_some() => self.selecting = false,
+            (KeyCode::Esc, _) => self.stop(),
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) if key.kind == KeyEventKind::Repeat => {}
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                if self.composer.is_empty() {
+                    return Ok(false);
+                }
+                self.drag = None;
+                self.selecting = false;
+                self.flash = None;
+                self.clear_composer();
+            }
+            (KeyCode::Char('v'), KeyModifiers::CONTROL) => self.paste_clipboard(),
+            (KeyCode::Enter, KeyModifiers::NONE) => self.submit()?,
+            (KeyCode::Char('j'), KeyModifiers::CONTROL) | (KeyCode::Enter, _)
+                if self.image_request.is_none() =>
+            {
+                self.composer.insert_newline();
+            }
+            (KeyCode::PageUp, _) => {
+                self.move_scroll(-(isize::try_from(self.page).unwrap_or(isize::MAX)));
+            }
+            (KeyCode::PageDown, _) => {
+                self.move_scroll(isize::try_from(self.page).unwrap_or(isize::MAX));
+            }
+            (KeyCode::End, KeyModifiers::CONTROL) => self.top = None,
+            (direction @ (KeyCode::Up | KeyCode::Down), KeyModifiers::NONE) => {
+                let up = direction == KeyCode::Up;
+                if self.recalled.is_some() || !self.composer.vertical(up) {
+                    self.recall(up);
+                }
+            }
+            _ if self.image_request.is_some() => {}
+            _ => {
+                self.flash = None;
+                if self.composer.input(key) {
+                    self.recalled = None;
+                    self.unsent = None;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn scroll_target(&self) -> usize {
+        self.top.unwrap_or(self.max_scroll).min(self.max_scroll)
+    }
+
+    pub(super) fn set_scroll_target(&mut self, row: usize) {
+        self.top = (row < self.max_scroll).then_some(row);
+    }
+
+    fn move_scroll(&mut self, amount: isize) {
+        self.set_scroll_target(self.scroll_target().saturating_add_signed(amount));
+    }
+
+    pub(super) fn selection_scroll_step(&self) -> Option<(usize, usize, usize)> {
+        if !self.selecting || self.overlay.is_some() || self.switching_chat || self.chat.height == 0
+        {
+            return None;
+        }
+        let (direction, column) = self.drag.as_ref()?.edge?;
+        let top = self.scroll_target().checked_add_signed(direction)?;
+        let row = if direction < 0 {
+            top
+        } else {
+            top + usize::from(self.chat.height - 1)
+        };
+        (top <= self.max_scroll).then_some((top, row, column))
+    }
+
+    pub(super) fn extend_selection(&mut self, row: usize, column: usize) {
+        if let Some(drag) = &mut self.drag {
+            drag.moved |= drag.position != (row, column);
+            if let Some(offset) = self.timeline.offset(row, column) {
+                drag.end = offset;
+            }
+        }
+    }
+
+    pub(super) fn mouse(
+        &mut self,
+        mouse: MouseEvent,
+        row_at_pointer: Option<usize>,
+        smooth_scroll: &mut SmoothScroll,
+    ) {
+        let in_chat = self.chat.contains((mouse.column, mouse.row).into());
+        let column = usize::from(mouse.column.saturating_sub(self.chat.x));
+        let mut row = row_at_pointer
+            .unwrap_or_else(|| self.scroll + usize::from(mouse.row.saturating_sub(self.chat.y)));
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.move_scroll(-1),
+            MouseEventKind::ScrollDown => self.move_scroll(1),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.drag = None;
+                self.selecting = false;
+                self.flash = None;
+                self.pressed_tool = None;
+                if in_chat
+                    && self.timeline.link(row, column).is_none()
+                    && let Some(toggle) = self.timeline.tool_toggle(row, column)
+                {
+                    self.pressed_tool = Some((row, column, toggle));
+                }
+                if in_chat && let Some(offset) = self.timeline.offset(row, column) {
+                    self.drag = Some(Drag {
+                        origin: offset.clone(),
+                        end: offset,
+                        position: (row, column),
+                        moved: false,
+                        edge: None,
+                    });
+                    self.selecting = true;
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.pressed_tool = None;
+                if !self.selecting {
+                    return;
+                }
+                if let Some(drag) = &mut self.drag {
+                    drag.edge = if mouse.row <= self.chat.top() {
+                        row = self.scroll;
+                        Some((-1, column))
+                    } else if mouse.row >= self.chat.bottom().saturating_sub(1) {
+                        row = self.scroll + usize::from(self.chat.height.saturating_sub(1));
+                        Some((1, column))
+                    } else {
+                        None
+                    };
+                }
+                self.extend_selection(row, column);
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let selecting = std::mem::take(&mut self.selecting);
+                if let Some((pressed_row, pressed_column, toggle)) = self.pressed_tool.take()
+                    && in_chat
+                    && (pressed_row, pressed_column) == (row, column)
+                    && self.timeline.tool_toggle(row, column) == Some(toggle)
+                {
+                    self.toggle_tool(toggle);
+                    self.drag = None;
+                    self.top = Some(smooth_scroll.hold_position().unwrap_or(self.scroll));
+                } else if selecting && self.drag.as_ref().is_some_and(|drag| drag.moved) {
+                    self.copy_selection();
+                } else if selecting
+                    && let Some(drag) = &self.drag
+                    && in_chat
+                    && drag.position == (row, column)
+                    && let Some(Link::File(path)) = self.timeline.link(row, column)
+                    && let Err(error) = open_file_link(&self.info.cwd, path)
+                {
+                    self.flash = Some(error.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn copy_selection(&mut self) {
+        let Some(range) = self.drag.as_ref().and_then(Drag::range) else {
+            return;
+        };
+        let Some(text) = self.timeline.copied.get(range) else {
+            return;
+        };
+        self.flash = Some(copy_to_clipboard(text));
+    }
+
+    pub(super) fn copy_last_message(&mut self) {
+        let message = self.history.iter().rev().find_map(|entry| match entry {
+            Entry::Assistant { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        });
+        self.flash = Some(match message {
+            Some(text) => copy_to_clipboard(text),
+            None => "No assistant message to copy yet".into(),
+        });
+    }
+
+    pub(super) fn paste_text(&mut self, text: &str) {
+        self.recalled = None;
+        self.unsent = None;
+        if let Some(path) = attachments::dropped_file(text, &self.info.cwd) {
+            self.request_image(ImageSource::File(path));
+        } else {
+            self.composer
+                .insert_str(clean(&text.replace("\r\n", "\n").replace('\r', "\n")));
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        if self.image_request.is_some() {
+            self.flash = Some("Loading attachments…".into());
+            return;
+        }
+
+        self.request_image(ImageSource::Clipboard);
+    }
+
+    fn request_image(&mut self, source: ImageSource) {
+        let id = uuid::Uuid::new_v4();
+        self.image_request = self
+            .commands
+            .send(Command::AttachImage(id, source))
+            .ok()
+            .map(|()| id);
+    }
+
+    pub(super) fn prompts(&self) -> impl ExactSizeIterator<Item = (usize, &Entry)> {
+        self.prompt_entries
+            .iter()
+            .rev()
+            .map(|&index| (index, &self.history[index]))
+    }
+
+    pub(super) fn recall(&mut self, up: bool) {
+        if self.image_request.is_some() {
+            return;
+        }
+        let index = match (up, self.recalled) {
+            (true, None) => 0,
+            (true, Some(index)) => index + 1,
+            (false, Some(index)) if index > 0 => index - 1,
+            (false, Some(_)) => {
+                self.image_request = None;
+                if self.flash.as_deref() == Some("Loading attachments…") {
+                    self.flash = None;
+                }
+                self.composer = Composer::from_prompt(self.unsent.take().unwrap_or_default());
+                self.recalled = None;
+                return;
+            }
+            (false, None) => return,
+        };
+        let Some((_, Entry::User { text, images, .. })) = self.prompts().nth(index) else {
+            return;
+        };
+        let prompt = Prompt {
+            text: text.clone(),
+            images: Vec::new(),
+        };
+        let images = images.clone();
+        if self.recalled.is_none() {
+            self.unsent = Some(self.composer.prompt());
+        }
+        self.image_request = if images.is_empty() {
+            if self.flash.as_deref() == Some("Loading attachments…") {
+                self.flash = None;
+            }
+            None
+        } else {
+            let request = uuid::Uuid::new_v4();
+            self.flash = Some("Loading attachments…".into());
+            self.commands
+                .send(Command::LoadRecallImages {
+                    request,
+                    session: self.info.id,
+                    images,
+                })
+                .ok()
+                .map(|()| request)
+        };
+        self.recalled = Some(index);
+        self.composer = Composer::from_prompt(prompt);
+    }
+}
+
+fn open_file_link(cwd: &Path, link: &str) -> Result<()> {
+    let path = match url::Url::parse(link) {
+        Ok(url) if url.scheme() == "file" => url
+            .to_file_path()
+            .map_err(|()| anyhow::anyhow!("Invalid file link"))?,
+        Ok(_) => bail!("Unsupported link type"),
+        Err(_) => url::Url::from_directory_path(cwd)
+            .ok()
+            .and_then(|base| base.join(link).ok())
+            .and_then(|url| url.to_file_path().ok())
+            .context("Invalid file link")?,
+    };
+    if !path.is_file() {
+        bail!("File link does not exist: {}", path.display());
+    }
+    #[cfg(target_os = "macos")]
+    tokio::process::Command::new("open")
+        .env_remove(crate::program_resume::TOKEN_ENV)
+        .arg("-t")
+        .arg(&path)
+        .spawn()
+        .context("Could not open file")?;
+    #[cfg(not(target_os = "macos"))]
+    open::that_detached(&path).context("Could not open file")?;
+    Ok(())
+}

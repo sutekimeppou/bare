@@ -1,0 +1,290 @@
+use std::ops::Range;
+
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Color, Style};
+use ratatui::widgets::Widget;
+use ratatui_textarea::{CursorMove, DataCursor, Input, Key, TextArea, WrapMode};
+
+use bare_proto::{Image, Prompt, marker};
+
+const MAX_ROWS: u16 = 6;
+const BACKGROUND: Color = Color::Rgb(33, 33, 35);
+
+pub struct Composer {
+    input: TextArea<'static>,
+    wrap_width: u16,
+    images: Vec<Image>,
+}
+
+impl Default for Composer {
+    fn default() -> Self {
+        Self::from_prompt(Prompt::default())
+    }
+}
+
+impl Composer {
+    pub fn from_prompt(prompt: Prompt) -> Self {
+        let mut input = TextArea::new(prompt.text.split('\n').map(str::to_owned).collect());
+        input.set_style(Style::default().fg(Color::White).bg(BACKGROUND));
+        input.set_cursor_line_style(Style::default());
+        input.set_cursor_style(Style::default());
+        input.set_placeholder_text("Type a message");
+        input.set_placeholder_style(Style::default().fg(Color::DarkGray).bg(BACKGROUND));
+        input.set_wrap_mode(WrapMode::WordOrGlyph);
+        input.move_cursor(CursorMove::Bottom);
+        input.move_cursor(CursorMove::End);
+        Self {
+            input,
+            wrap_width: 0,
+            images: prompt.images,
+        }
+    }
+
+    pub fn lines(&self) -> &[String] {
+        self.input.lines()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.input.is_empty()
+    }
+
+    pub fn set_images(&mut self, images: Vec<Image>) {
+        self.images = images;
+        self.snap_cursor(true);
+    }
+
+    pub fn insert_str(&mut self, text: impl AsRef<str>) {
+        self.input.insert_str(text);
+        self.snap_cursor(true);
+    }
+
+    pub fn insert_newline(&mut self) {
+        self.input.insert_newline();
+    }
+
+    pub fn prompt(&self) -> Prompt {
+        let text = self.input.lines().join("\n");
+        let mut images: Vec<_> = self
+            .images
+            .iter()
+            .filter_map(|image| {
+                text.find(&marker(image.number))
+                    .map(|position| (position, image.clone()))
+            })
+            .collect();
+        images.sort_by_key(|(position, _)| *position);
+        Prompt {
+            text,
+            images: images.into_iter().map(|(_, image)| image).collect(),
+        }
+    }
+
+    pub fn attach(&mut self, bytes: Vec<u8>) {
+        // Removing a label removes its attachment when the prompt is sent.
+        let text = self.input.lines().join("\n");
+        self.images
+            .retain(|image| text.contains(&marker(image.number)));
+        let number = (1..=text.len() + 1)
+            .find(|number| !text.contains(&marker(*number)))
+            .unwrap_or(1);
+        self.input.insert_str(marker(number));
+        self.images.push(Image { number, bytes });
+    }
+
+    pub fn input(&mut self, key: impl Into<Input>) -> bool {
+        let key = key.into();
+        if self.delete_across_marker(&key) {
+            return true;
+        }
+
+        let before = self.input.cursor();
+        let modified = self.input.input(key);
+        self.snap_cursor(self.input.cursor() >= before);
+        modified
+    }
+
+    fn markers_on(&self, row: usize) -> impl Iterator<Item = Range<usize>> {
+        let line = &self.input.lines()[row];
+        self.images.iter().flat_map(move |image| {
+            let label = marker(image.number);
+            let spans: Vec<_> = line
+                .match_indices(&label)
+                .map(|(offset, _)| {
+                    let start = line[..offset].chars().count();
+                    start..start + label.len()
+                })
+                .collect();
+            spans
+        })
+    }
+
+    fn snap_cursor(&mut self, forward: bool) {
+        let DataCursor(row, column) = self.input.cursor();
+        let marker = self
+            .markers_on(row)
+            .find(|marker| marker.start < column && column < marker.end);
+        if let Some(marker) = marker {
+            let edge = if forward { marker.end } else { marker.start };
+            self.input
+                .move_cursor(CursorMove::Jump(super::cell(row), super::cell(edge)));
+        }
+    }
+
+    fn delete_across_marker(&mut self, key: &Input) -> bool {
+        let backwards = match (key.key, key.ctrl, key.alt) {
+            (Key::Backspace, false, _)
+            | (Key::Char('h' | 'w'), true, false)
+            | (Key::Char('h'), false, true) => true,
+            (Key::Delete, false, _)
+            | (Key::Char('d'), true, false)
+            | (Key::Char('d'), false, true) => false,
+            _ => return false,
+        };
+        if self.input.is_selecting() {
+            return false;
+        }
+
+        let DataCursor(row, column) = self.input.cursor();
+        let markers: Vec<_> = self.markers_on(row).collect();
+        if markers.is_empty() {
+            return false;
+        }
+
+        // Let the textarea determine the deletion boundary (including word shortcuts).
+        // A deletion that joins two lines can't split a marker.
+        let line = &self.input.lines()[row];
+        let mut probe = TextArea::from([line.as_str()]);
+        probe.move_cursor(CursorMove::Jump(0, super::cell(column)));
+        if !probe.input(key.clone()) {
+            return false;
+        }
+
+        let removed = line.chars().count() - probe.lines()[0].chars().count();
+        let (mut start, mut end) = if backwards {
+            (column - removed, column)
+        } else {
+            (column, column + removed)
+        };
+        let original = (start, end);
+        for marker in markers {
+            if start < marker.end && marker.start < end {
+                start = start.min(marker.start);
+                end = end.max(marker.end);
+            }
+        }
+        if (start, end) == original {
+            return false;
+        }
+
+        // Commit the expanded range as one edit so undo restores the whole label.
+        self.input
+            .move_cursor(CursorMove::Jump(super::cell(row), super::cell(start)));
+        self.input.delete_str(end - start)
+    }
+
+    pub fn vertical(&mut self, up: bool) -> bool {
+        let before = self.input.cursor();
+        self.input
+            .move_cursor(if up { CursorMove::Up } else { CursorMove::Down });
+        let moved = self.input.cursor() != before;
+        self.snap_cursor(!up);
+        moved
+    }
+
+    pub fn height(&mut self, width: u16) -> u16 {
+        if width == 0 {
+            return 1;
+        }
+        if width != self.wrap_width {
+            // The textarea computes its wrap map on render. Prime it at the new
+            // width without painting so layout and drawing use the same rows.
+            let area = Rect::new(0, 0, width, MAX_ROWS);
+            (&self.input).render(area, &mut Buffer::empty(Rect::default()));
+            self.wrap_width = width;
+        }
+
+        let mut rows = 1;
+        let mut start = self.input.screen_to_data(0, 0);
+        for row in 1..MAX_ROWS {
+            let next = self.input.screen_to_data(row.into(), 0);
+            if next == start {
+                // screen_to_data clamps rows beyond the end to the last row.
+                break;
+            }
+            rows += 1;
+            start = next;
+        }
+        (rows + u16::from(self.needs_cursor_row(width))).min(MAX_ROWS)
+    }
+
+    fn needs_cursor_row(&self, width: u16) -> bool {
+        self.input.screen_cursor().col >= usize::from(width)
+    }
+
+    fn color_markers(&self, buffer: &mut Buffer, area: Rect) {
+        if self.images.is_empty() {
+            return;
+        }
+        let (top, left) = self.input.scroll_offset();
+        for y in area.y..area.bottom() {
+            let row = usize::from(top) + usize::from(y - area.y);
+            let DataCursor(line, _) = self.input.screen_to_data(row, 0);
+            let markers: Vec<_> = self.markers_on(line).collect();
+            if markers.is_empty() {
+                continue;
+            }
+            for x in area.x..area.right() {
+                let col = usize::from(left) + usize::from(x - area.x);
+                let DataCursor(_, column) = self.input.screen_to_data(row, col);
+                if markers.iter().any(|range| range.contains(&column)) {
+                    buffer[(x, y)].set_fg(Color::Green);
+                }
+            }
+        }
+    }
+
+    pub fn draw(&self, frame: &mut Frame, area: Rect, focused: bool) -> Option<Position> {
+        if area.is_empty() {
+            return None;
+        }
+        frame
+            .buffer_mut()
+            .set_style(area, Style::default().bg(BACKGROUND));
+
+        let extra_row = self.needs_cursor_row(area.width);
+        let text_area = Rect {
+            height: area.height - u16::from(extra_row),
+            ..area
+        };
+        if !text_area.is_empty() {
+            frame.render_widget(&self.input, text_area);
+            self.color_markers(frame.buffer_mut(), text_area);
+        }
+
+        let cursor = self.input.screen_cursor();
+        let (top, _) = self.input.scroll_offset();
+        let mut row = cursor.row.saturating_sub(usize::from(top));
+        let column = if extra_row { 0 } else { cursor.col };
+        if extra_row && text_area.height > 0 {
+            row += 1;
+            // Open a blank row immediately after the caret's text row, even if
+            // there are more logical lines below it. Only the display changes.
+            let buffer = frame.buffer_mut();
+            for y in (area.y + super::cell(row)..area.bottom() - 1).rev() {
+                let from = buffer.index_of(area.x, y);
+                let to = buffer.index_of(area.x, y + 1);
+                for offset in 0..usize::from(area.width) {
+                    buffer.content.swap(from + offset, to + offset);
+                }
+            }
+        }
+
+        focused.then(|| {
+            let x = area.x + super::cell(column);
+            let y = area.y + super::cell(row.min(usize::from(area.height - 1)));
+            (x, y).into()
+        })
+    }
+}

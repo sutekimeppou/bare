@@ -1,29 +1,15 @@
-mod activity;
-mod agent;
-mod attachments;
-mod auth;
-mod commands;
-mod config;
-mod mcp;
-mod openai;
-mod program_resume;
-mod resources;
-mod runner;
-mod session;
-mod tui;
-
+use bare_core::{config, openai::OpenAi, session::Session};
+use bare_mcp as mcp;
+use bare_runtime as runner;
+use bare_tui as tui;
 use std::io::IsTerminal as _;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use tokio::sync::mpsc;
-use uuid::Uuid;
 
-use crate::openai::OpenAi;
-use crate::session::Session;
+use uuid::Uuid;
 
 #[derive(Parser)]
 #[command(version, about = "A fullscreen coding agent with one Python tool")]
@@ -35,7 +21,7 @@ struct Args {
     #[arg(long)]
     resume: Option<Uuid>,
 
-    /// Use this directory for Bare state instead of BARE_HOME or ~/.bare.
+    /// Use this directory for Bare state instead of `BARE_HOME` or ~/.bare.
     #[arg(long)]
     home: Option<PathBuf>,
 
@@ -46,7 +32,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Connect your ChatGPT subscription in a browser.
+    /// Connect your `ChatGPT` subscription in a browser.
     Login,
     /// List the models available on your subscription.
     Models,
@@ -82,7 +68,7 @@ async fn main() -> Result<()> {
         return runner::python_cli(&root, command).await;
     }
 
-    let config = config::Config::load(&root)?;
+    let config = config::load(&root)?;
     if let Some(Command::Mcp(command)) = args.command {
         return mcp::Mcp::new(root, std::env::current_dir()?, config.mcp_servers)?
             .cli(command)
@@ -106,36 +92,10 @@ async fn main() -> Result<()> {
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
         "Bare needs an interactive terminal."
     );
-    openai.auth.check()?;
-    let (models, catalog_fresh) = openai.cached_models();
-
-    let session = match args.resume {
-        Some(id) => Session::open(&root, id, args.model)?,
-        None => {
-            let model = args.model.unwrap_or_else(|| openai::default_model(&models));
-            Session::create(&root, std::env::current_dir()?, model)?
-        }
-    };
-    let (commands, command_rx) = mpsc::unbounded_channel();
-    let (event_tx, events) = mpsc::unbounded_channel();
-    let openai = Arc::new(openai);
-    let refresh_events = event_tx.downgrade();
-    let (agent, chat) = agent::Agent::new(openai.clone(), root.clone(), session, config, event_tx)?;
-    let catalog_refresh = (!catalog_fresh).then(|| {
-        tokio::spawn(async move {
-            if let Ok(models) = openai.models().await
-                && let Some(events) = refresh_events.upgrade()
-            {
-                let _ = events.send(agent::Event::Models(models));
-            }
-        })
-    });
-    let worker = tokio::spawn(agent.run(command_rx));
-    let result = tui::run(tui::View::new(chat, root.clone(), models, commands), events).await;
-    if let Some(refresh) = catalog_refresh {
-        refresh.abort();
-    }
-    worker.await.context("The agent stopped unexpectedly")?;
+    let app = bare_core::start(openai, root.clone(), args.resume, args.model, config)?;
+    let view = tui::View::new(app.chat, root.clone(), app.models, app.commands);
+    let result = tui::run(view, app.events).await;
+    app.worker.await.context("The agent stopped unexpectedly")?;
     if let Some(id) = result? {
         let mut command = format!("bare --resume {id}");
         if custom_home {
