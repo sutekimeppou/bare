@@ -23,6 +23,26 @@ impl Status {
         matches!(self, Self::Working(_))
     }
 
+    pub fn notify(&self, out: &mut impl Write) -> io::Result<()> {
+        // OSC 777 carries plain text, so strip terminal controls before writing it.
+        let preview;
+        let message = match self {
+            Self::Done(Some(text)) => {
+                preview = text.replace(char::is_control, "");
+                if preview.trim().is_empty() {
+                    "Task completed"
+                } else {
+                    preview.trim()
+                }
+            }
+            Self::Done(None) => "Task completed",
+            Self::Error => "Task failed",
+            _ => return Ok(()),
+        };
+        write!(out, "\x1b]777;notify;Bare;{message}\x1b\\")?;
+        out.flush()
+    }
+
     pub fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
         let (state, message) = match self {
             Self::Idle => ("idle", None),

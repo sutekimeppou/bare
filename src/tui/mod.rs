@@ -462,7 +462,7 @@ impl View {
                 }
                 event = events.recv() => {
                     let previous_id = self.info.id;
-                    self.on_agent(event.context("The agent stopped unexpectedly")?)?;
+                    self.on_agent(event.context("The agent stopped unexpectedly")?, terminal.backend())?;
                     if self.info.id != previous_id && let Some(program_resume) = program_resume {
                         program_resume.report(terminal.backend(), &self.info, &self.root);
                     }
@@ -1110,7 +1110,7 @@ impl View {
         }
     }
 
-    fn on_agent(&mut self, event: agent::Event) -> Result<()> {
+    fn on_agent(&mut self, event: agent::Event, output: &mut impl io::Write) -> Result<()> {
         match event {
             agent::Event::Skills(skills) => self.command_items = menu_items(skills),
             agent::Event::Models(models) => self.models = models,
@@ -1272,6 +1272,9 @@ impl View {
                         Outcome::Cancelled => Status::Idle,
                         Outcome::Failed => Status::Error,
                     };
+                    if was_turn && std::env::var("TERM_PROGRAM").as_deref() == Ok("rex") {
+                        self.status.notify(output)?;
+                    }
                 }
             }
         }
