@@ -852,11 +852,12 @@ impl View {
             (KeyCode::Esc, _) if self.drag.take().is_some() => self.selecting = false,
             (KeyCode::Esc, _) => self.stop(),
             (KeyCode::Char('c'), KeyModifiers::CONTROL) if key.kind == KeyEventKind::Repeat => {}
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) if self.copy_selection() => {}
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) if self.composer.is_empty() => {
-                return Ok(false);
-            }
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                if self.composer.is_empty() {
+                    return Ok(false);
+                }
+                self.drag = None;
+                self.selecting = false;
                 self.flash = None;
                 self.clear_composer();
             }
@@ -1370,12 +1371,12 @@ impl View {
         self.clipboard.as_mut().context("Clipboard is unavailable")
     }
 
-    fn copy_selection(&mut self) -> bool {
+    fn copy_selection(&mut self) {
         let Some(range) = self.drag.as_ref().and_then(Drag::range) else {
-            return false;
+            return;
         };
         let Some(text) = self.timeline.copied.get(range) else {
-            return false;
+            return;
         };
         self.flash = Some(
             match execute!(stdout(), CopyToClipboard::to_clipboard_from(text)) {
@@ -1383,7 +1384,6 @@ impl View {
                 Err(error) => format!("Could not copy: {error}"),
             },
         );
-        true
     }
 
     fn paste_text(&mut self, text: &str) {
@@ -2204,7 +2204,7 @@ impl View {
                     Line::from("Enter send · Shift+Enter / Ctrl+J newline"),
                     Line::from("Esc stop · F10 quit"),
                     Line::from("Ctrl+C clear draft or quit if empty"),
-                    Line::from("Drag to copy chat text; Ctrl+C copies again"),
+                    Line::from("Drag to copy chat text"),
                     Line::from("Use terminal shortcuts to open web links and paste text"),
                     Line::from("Ctrl+V pastes from the host; drop an image file to attach"),
                     Line::from("Page Up / Down scroll · Ctrl+End latest · Up / Down recall"),
