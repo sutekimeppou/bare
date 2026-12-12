@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::attachments::Prompt;
 use crate::config::{Config, ModelSettings};
-use crate::mcp::Mcp;
+use crate::mcp::{self, AuthAction, Mcp};
 use crate::openai::{
     InterruptedStream, MessagePhase, Model, OpenAi, RejectedTranscript, Response, ResponseDelta,
 };
@@ -41,10 +41,14 @@ pub enum Command {
     Fork,
     SwitchChat(Option<Uuid>),
     Rewind(usize),
+    Mcp(String, mcp::Action),
+    McpAuth(String, AuthAction),
 }
 
 pub enum Event {
     Entry(Entry),
+    Mcp(std::collections::BTreeMap<String, mcp::Monitor>),
+    McpAuth(Option<String>, String),
     Skills(Vec<Skill>),
     Models(Vec<Model>),
     MessageStarted(Option<MessagePhase>),
@@ -140,15 +144,34 @@ impl Agent {
 
     pub async fn run(mut self, mut commands: UnboundedReceiver<Command>) {
         self.mcp.start_connections();
+        self.emit(Event::Mcp(self.mcp.monitors()));
         self.emit(Event::Skills(self.resources.skills().cloned().collect()));
 
+        let mut login: Option<(String, tokio_util::task::AbortOnDropHandle<Result<bool>>)> = None;
         let mut deferred = None;
         loop {
             let command = match deferred.take() {
                 Some(command) => command,
-                None => match commands.recv().await {
-                    Some(command) => command,
-                    None => break,
+                None => tokio::select! {
+                    command = commands.recv() => match command {
+                        Some(command) => command,
+                        None => break,
+                    },
+                    result = async { (&mut login.as_mut().unwrap().1).await }, if login.is_some() => {
+                        let (name, _) = login.take().unwrap();
+                        let message = match result {
+                            Ok(Ok(true)) => {
+                                self.mcp.manage(&name, mcp::Action::Reconnect).await;
+                                self.emit(Event::Mcp(self.mcp.monitors()));
+                                format!("Signed in to {name}")
+                            }
+                            Ok(Ok(false)) => format!("{name} allows unauthenticated connections"),
+                            Ok(Err(error)) => format!("{name} sign-in failed: {error}"),
+                            Err(_) => format!("{name} sign-in stopped"),
+                        };
+                        self.emit(Event::McpAuth(None, message));
+                        continue;
+                    }
                 },
             };
             let result = match command {
@@ -159,6 +182,47 @@ impl Agent {
                 } => {
                     self.turn(prompt, &cancel, &steering, &mut commands, &mut deferred)
                         .await
+                }
+                Command::McpAuth(name, action) => {
+                    let message = match action {
+                        AuthAction::Cancel => {
+                            if let Some((_, task)) = login.take() {
+                                task.abort();
+                                let _ = task.await;
+                            }
+                            "Sign-in cancelled".into()
+                        }
+                        _ if login.is_some() => "Another sign-in is in progress".into(),
+                        AuthAction::Login => match self.mcp.login(&name, |url| {
+                            open::that_detached(url).context("Could not open browser")
+                        }) {
+                            Ok(flow) => {
+                                let task =
+                                    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(flow));
+                                login = Some((name.clone(), task));
+                                format!("Finish signing in to {name} in your browser")
+                            }
+                            Err(error) => format!("{name} sign-in failed: {error}"),
+                        },
+                        AuthAction::Logout => match self.mcp.logout(&name).await {
+                            Ok(()) => {
+                                self.mcp.manage(&name, mcp::Action::Reconnect).await;
+                                self.emit(Event::Mcp(self.mcp.monitors()));
+                                format!("Signed out of {name}")
+                            }
+                            Err(error) => format!("{name} sign-out failed: {error}"),
+                        },
+                    };
+                    self.emit(Event::McpAuth(
+                        login.as_ref().map(|(name, _)| name.clone()),
+                        message,
+                    ));
+                    continue;
+                }
+                Command::Mcp(name, action) => {
+                    self.mcp.manage(&name, action).await;
+                    self.emit(Event::Mcp(self.mcp.monitors()));
+                    continue;
                 }
                 Command::SetModel(model) => {
                     self.change_settings(Some(model), None);
@@ -364,6 +428,7 @@ impl Agent {
         self.record(Entry::User {
             text: prompt.text,
             prompt_id: Some(prompt_id),
+            timestamp_ms: Some(timestamp_ms() as u64),
             images,
         })?;
         self.context.append(vec![message])?;

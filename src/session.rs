@@ -20,6 +20,8 @@ pub enum Entry {
     User {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<SavedImage>,
@@ -443,6 +445,7 @@ impl Session {
             text,
             images,
             prompt_id,
+            ..
         }) = history.get(index)
         else {
             anyhow::bail!("This prompt is no longer in the chat");
@@ -498,6 +501,7 @@ impl Session {
                     text,
                     images,
                     prompt_id,
+                    ..
                 } => items.push(
                     self.restore_prompt(text, images)?
                         .message(text, *prompt_id)?,

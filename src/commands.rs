@@ -7,6 +7,7 @@ pub enum Builtin {
     Help,
     History,
     Latest,
+    Mcp,
     Model,
     Effort,
     New,
@@ -15,12 +16,13 @@ pub enum Builtin {
 }
 
 impl Builtin {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Copy,
         Self::Fork,
         Self::Help,
         Self::History,
         Self::Latest,
+        Self::Mcp,
         Self::Model,
         Self::Effort,
         Self::New,
@@ -35,6 +37,7 @@ impl Builtin {
             Self::Help => "/help",
             Self::History => "/history",
             Self::Latest => "/latest",
+            Self::Mcp => "/mcp",
             Self::Model => "/model",
             Self::Effort => "/effort",
             Self::New => "/new",
@@ -50,6 +53,7 @@ impl Builtin {
             Self::Help => "Show keyboard shortcuts",
             Self::History => "Rewind the chat and edit an earlier prompt",
             Self::Latest => "Jump to the latest turn",
+            Self::Mcp => "Manage MCP servers and tools",
             Self::Model => "Change model for this chat",
             Self::Effort => "Change reasoning effort for this model",
             Self::New => "Start a new chat",
@@ -59,7 +63,10 @@ impl Builtin {
     }
 
     pub fn has_options(self) -> bool {
-        matches!(self, Self::Model | Self::Effort | Self::Resume)
+        matches!(
+            self,
+            Self::Model | Self::Effort | Self::Resume | Self::History | Self::Mcp
+        )
     }
 
     pub fn from_input(input: &str) -> Option<Self> {

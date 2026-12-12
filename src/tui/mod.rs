@@ -2,6 +2,7 @@ mod composer;
 mod highlight;
 mod input;
 mod markdown;
+mod picker;
 mod screen;
 mod smooth_scroll;
 mod status;
@@ -173,16 +174,14 @@ impl Drag {
 enum Overlay {
     Help,
     Session,
-    History(usize),
 }
 
 #[derive(Clone)]
-struct Completion<'a> {
+struct Completion {
     label: String,
-    description: &'a str,
-    size: Option<u64>,
-    text: String,
-    accepts_arguments: bool,
+    description: String,
+    detail: Option<String>,
+    action: picker::Action,
 }
 
 type ChatScan = (Vec<SavedChat>, usize);
@@ -216,8 +215,9 @@ pub struct View {
     models: Vec<Model>,
     model_pending: bool,
     switching_chat: bool,
+    picker: picker::Picker,
     saved_chats: Option<Vec<SavedChat>>,
-    resume_results: Vec<Completion<'static>>,
+    resume_results: Vec<Completion>,
     saved_chats_load: Option<JoinHandle<Result<ChatScan>>>,
     pending_efforts: VecDeque<String>,
     history: Vec<Entry>,
@@ -278,6 +278,7 @@ impl View {
             models,
             model_pending: false,
             switching_chat: false,
+            picker: picker::Picker::default(),
             saved_chats: None,
             resume_results: Vec::new(),
             saved_chats_load: None,
@@ -468,6 +469,12 @@ impl View {
                     }
                     dirty = true;
                 }
+                result = self.picker.loads.join_next(), if !self.picker.loads.is_empty() => {
+                    if let Some(Ok((name, result))) = result {
+                        self.picker.servers.insert(name, result);
+                        dirty = true;
+                    }
+                }
                 result = async { self.saved_chats_load.as_mut().unwrap().await }, if self.saved_chats_load.is_some() => {
                     self.saved_chats_load = None;
                     if self.resume_argument().is_some() {
@@ -588,6 +595,7 @@ impl View {
             self.command_index = 0;
             self.command_menu_hidden = false;
             self.refresh_resume_results();
+            self.refresh_picker();
         }
         if self.resume_argument().is_some() {
             if self.saved_chats.is_none() && self.saved_chats_load.is_none() {
@@ -637,7 +645,9 @@ impl View {
         if let Some((name, argument)) = line.split_once(char::is_whitespace) {
             return Builtin::from_input(name)
                 .filter(|command| {
-                    command.has_options() && !argument.trim_start().contains(char::is_whitespace)
+                    matches!(command, Builtin::History | Builtin::Mcp)
+                        || (command.has_options()
+                            && !argument.trim_start().contains(char::is_whitespace))
                 })
                 .map(|_| line.as_str());
         }
@@ -649,7 +659,7 @@ impl View {
         (name == Builtin::Resume.name()).then(|| argument.trim_start())
     }
 
-    fn resume_matches(&self, argument: &str) -> Vec<Completion<'static>> {
+    fn resume_matches(&self, argument: &str) -> Vec<Completion> {
         let exact = Uuid::parse_str(argument).ok();
         let argument = argument.to_lowercase();
         let chats = self
@@ -695,10 +705,9 @@ impl View {
                     chat.info.forked_from,
                     Completion {
                         label,
-                        description: "",
-                        size: Some(chat.journal_bytes),
-                        text: format!("/resume {id}"),
-                        accepts_arguments: false,
+                        description: String::new(),
+                        detail: Some(file_size(chat.journal_bytes)),
+                        action: picker::Action::Complete(format!("/resume {id}"), false),
                     },
                 ))
             })
@@ -734,7 +743,7 @@ impl View {
         options
     }
 
-    fn command_matches(&self) -> Cow<'_, [Completion<'_>]> {
+    fn command_matches(&self) -> Cow<'_, [Completion]> {
         let Some(prefix) = self
             .command_prefix()
             .filter(|_| !self.command_menu_hidden && self.overlay.is_none())
@@ -745,6 +754,8 @@ impl View {
         if let Some((name, argument)) = prefix.split_once(char::is_whitespace) {
             let argument = argument.trim_start();
             let mut options = match Builtin::from_input(name) {
+                Some(Builtin::History) => return Cow::Owned(self.history_matches(argument)),
+                Some(Builtin::Mcp) => return Cow::Owned(self.picker.mcp_matches(argument)),
                 Some(Builtin::Resume) => return Cow::Borrowed(&self.resume_results),
                 Some(Builtin::Model) => {
                     let mut models = vec![(self.info.model.as_str(), "Current model")];
@@ -779,10 +790,9 @@ impl View {
                     .into_iter()
                     .map(|(value, description)| Completion {
                         label: value.to_owned(),
-                        description,
-                        size: None,
-                        text: format!("{name} {value}"),
-                        accepts_arguments: false,
+                        description: description.into(),
+                        detail: None,
+                        action: picker::Action::Complete(format!("{name} {value}"), false),
                     })
                     .collect(),
             );
@@ -795,10 +805,9 @@ impl View {
                     let name = item.matching_name(prefix)?;
                     Some(Completion {
                         label: name.clone(),
-                        description: &item.description,
-                        size: None,
-                        text: name,
-                        accepts_arguments: item.accepts_arguments(),
+                        description: item.description.clone(),
+                        detail: None,
+                        action: picker::Action::Complete(name, item.accepts_arguments()),
                     })
                 })
                 .collect(),
@@ -814,6 +823,9 @@ impl View {
         {
             return Ok(false);
         }
+        if key.code == KeyCode::Esc && self.close_picker() {
+            return Ok(true);
+        }
         let matches = self.command_matches();
         let count = matches.len();
         if count == 0 {
@@ -826,20 +838,8 @@ impl View {
             KeyCode::Up => self.command_index = (selected + count - 1) % count,
             KeyCode::Down => self.command_index = (selected + 1) % count,
             KeyCode::Tab | KeyCode::Enter => {
-                let completion = &matches[selected];
-                let opens_options =
-                    Builtin::from_input(&completion.text).is_some_and(Builtin::has_options);
-                let mut text = completion.text.clone();
-                if opens_options || (key.code == KeyCode::Tab && completion.accepts_arguments) {
-                    text.push(' ');
-                }
-                self.composer = Composer::from_prompt(Prompt {
-                    text,
-                    images: Vec::new(),
-                });
-                if key.code == KeyCode::Enter && !opens_options {
-                    self.submit()?;
-                }
+                let action = matches[selected].action.clone();
+                self.pick(action, key.code)?;
             }
             _ => return Ok(false),
         }
@@ -856,13 +856,18 @@ impl View {
 
         let last_escape = self.last_escape.take();
         if self.overlay.is_some() {
-            self.overlay_key(key)?;
+            if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+                self.overlay = None;
+            }
             return Ok(true);
         }
 
         if key.code == KeyCode::Esc && key.modifiers.is_empty() {
             if last_escape.is_some_and(|pressed| pressed.elapsed() <= DOUBLE_ESCAPE) {
-                self.overlay = Some(Overlay::History(0));
+                if self.recall_load.is_none() {
+                    self.picker.draft = Some(std::mem::take(&mut self.composer));
+                    self.composer.insert_str("/history ");
+                }
                 return Ok(true);
             }
             self.last_escape = Some(Instant::now());
@@ -953,6 +958,8 @@ impl View {
                 });
                 self.command_menu_hidden = false;
                 self.command_index = 0;
+            } else if matches!(command, Builtin::History | Builtin::Mcp) {
+                self.command_menu_hidden = false;
             } else if !prompt.images.is_empty() || argument.contains(char::is_whitespace) {
                 self.flash = Some(format!("{name} takes one argument"));
             } else if command == Builtin::Resume {
@@ -978,7 +985,6 @@ impl View {
                     .context("The agent stopped")?;
                 self.status = Status::Working(Some("Forking"));
             }
-            Some(Builtin::History) => self.overlay = Some(Overlay::History(0)),
             Some(Builtin::Session) => self.overlay = Some(Overlay::Session),
             Some(Builtin::Help) => self.overlay = Some(Overlay::Help),
             Some(Builtin::Latest) => self.top = None,
@@ -1112,6 +1118,16 @@ impl View {
 
     fn on_agent(&mut self, event: agent::Event, output: &mut impl io::Write) -> Result<()> {
         match event {
+            agent::Event::McpAuth(name, message) => {
+                self.picker.signing_in = name;
+                self.flash = Some(prompt_preview(&message, 256));
+            }
+            agent::Event::Mcp(monitors) => {
+                self.picker.monitors = monitors;
+                if self.in_picker(Builtin::Mcp) {
+                    self.picker.load();
+                }
+            }
             agent::Event::Skills(skills) => self.command_items = menu_items(skills),
             agent::Event::Models(models) => self.models = models,
             agent::Event::Entry(entry) => {
@@ -1221,6 +1237,8 @@ impl View {
                         self.commands.clone(),
                     );
                     view.command_items = menu_items(chat.skills);
+                    view.picker.signing_in = self.picker.signing_in.take();
+                    view.picker.monitors = std::mem::take(&mut self.picker.monitors);
                     view.clipboard = self.clipboard.take();
                     *self = view;
                 }
@@ -1579,40 +1597,6 @@ impl View {
         self.composer = Composer::from_prompt(prompt);
     }
 
-    fn overlay_key(&mut self, key: KeyEvent) -> Result<()> {
-        let Some(Overlay::History(selected)) = self.overlay else {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-                self.overlay = None;
-            }
-            return Ok(());
-        };
-        match key.code {
-            KeyCode::Esc => self.overlay = None,
-            KeyCode::Enter => {
-                let target = self.prompts().nth(selected).map(|(index, _)| index);
-                self.overlay = None;
-                if let Some(index) = target {
-                    if self.status.is_working() {
-                        self.flash =
-                            Some("Wait for the current turn to finish before rewinding".into());
-                    } else {
-                        self.commands
-                            .send(Command::Rewind(index))
-                            .context("The agent stopped")?;
-                        self.status = Status::Working(Some("Rewinding"));
-                    }
-                }
-            }
-            KeyCode::Up => self.overlay = Some(Overlay::History(selected.saturating_sub(1))),
-            KeyCode::Down => {
-                let last = self.prompts().count().saturating_sub(1);
-                self.overlay = Some(Overlay::History((selected + 1).min(last)));
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
     fn draw(
         &mut self,
         frame: &mut Frame,
@@ -1731,7 +1715,7 @@ impl View {
         }
     }
 
-    fn draw_command_menu(&self, frame: &mut Frame, area: Rect, items: &[Completion<'_>]) {
+    fn draw_command_menu(&self, frame: &mut Frame, area: Rect, items: &[Completion]) {
         if area.is_empty() {
             return;
         }
@@ -1758,8 +1742,8 @@ impl View {
                 );
             }
 
-            if let Some(bytes) = item.size {
-                let size = Line::from(file_size(bytes)).dim().right_aligned();
+            if let Some(detail) = &item.detail {
+                let size = Line::from(detail.as_str()).dim().right_aligned();
                 let [name, detail] = Layout::horizontal([
                     Constraint::Fill(1),
                     Constraint::Length(size.width() as u16),
@@ -1772,7 +1756,7 @@ impl View {
             }
 
             let name = format!("{:<name_width$.name_width$}  ", item.label);
-            let description = clean(item.description).dim();
+            let description = clean(&item.description).dim();
             frame.render_widget(Line::from(vec![name.into(), description]), row);
         }
     }
@@ -2334,30 +2318,6 @@ impl View {
                 }
                 (" Session ", lines)
             }
-            Overlay::History(selected) => {
-                let start = (selected + 1).saturating_sub(max_rows);
-                let mut lines: Vec<_> = self
-                    .prompts()
-                    .enumerate()
-                    .skip(start)
-                    .take(max_rows)
-                    .filter_map(|(index, (_, entry))| {
-                        let Entry::User { text, .. } = entry else {
-                            return None;
-                        };
-                        let label = prompt_preview(text, usize::from(width - 2));
-                        Some(if index == selected {
-                            Line::from(label).reversed()
-                        } else {
-                            Line::from(label)
-                        })
-                    })
-                    .collect();
-                if lines.is_empty() {
-                    lines.push(Line::from("No earlier prompts"));
-                }
-                (" History · Enter to rewind ", lines)
-            }
         };
         let height = (lines.len().min(max_rows) as u16 + 2).min(chat.height);
         let area = Rect::new(
@@ -2879,7 +2839,7 @@ fn draw_footer(frame: &mut Frame, footer: Rect, details_text: String, status: &S
 }
 // Matches arrive newest first. Insert each ancestor on first encounter so
 // activity in a fork moves its entire group up, without changing search results.
-fn group_forks(chats: Vec<(Uuid, Option<Uuid>, Completion<'static>)>) -> Vec<Completion<'static>> {
+fn group_forks(chats: Vec<(Uuid, Option<Uuid>, Completion)>) -> Vec<Completion> {
     let parents: BTreeMap<_, _> = chats.iter().map(|(id, parent, _)| (*id, *parent)).collect();
     let mut seen = HashSet::new();
     let mut children: BTreeMap<Option<Uuid>, Vec<Uuid>> = BTreeMap::new();

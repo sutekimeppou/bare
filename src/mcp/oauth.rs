@@ -37,6 +37,10 @@ impl Store {
         Self { path }
     }
 
+    pub fn exists(&self) -> bool {
+        self.path.is_file()
+    }
+
     fn read(&self) -> Result<Option<Record>> {
         if self.path.try_exists()? {
             Ok(Some(read_json(&self.path)?))
@@ -154,6 +158,7 @@ pub async fn login(
     resource: &str,
     settings: Option<&McpOAuth>,
     challenge: Option<String>,
+    open_browser: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
     let mut manager = manager(resource).await?;
     let discovery = manager
@@ -204,10 +209,7 @@ pub async fn login(
         .query_pairs()
         .find_map(|(name, value)| (name == "state").then_some(value.into_owned()))
         .context("OAuth authorization URL has no state")?;
-    println!("Finish signing in to {name} in your browser.");
-    if open::that_detached(authorization_url.as_str()).is_err() {
-        println!("Open this URL on this machine: {authorization_url}");
-    }
+    open_browser(authorization_url.as_str())?;
     let callback = timeout(
         Duration::from_secs(300),
         wait_for_callback(listener, &state, redirect.path()),
@@ -237,7 +239,6 @@ pub async fn login(
             challenge,
         },
     )?;
-    println!("Signed in to {name}.");
     Ok(())
 }
 

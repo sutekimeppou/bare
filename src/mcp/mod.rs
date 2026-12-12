@@ -22,6 +22,7 @@ use rmcp::transport::streamable_http_client::{
 };
 use serde_json::{Value, json};
 use tokio::process::Command;
+use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -56,10 +57,58 @@ struct Connection {
     tools: Option<(Instant, Arc<[Tool]>)>,
 }
 
+#[derive(Clone, Copy)]
+pub enum Action {
+    Reconnect,
+    Disable,
+    Enable,
+}
+
+#[derive(Clone, Copy)]
+pub enum AuthAction {
+    Login,
+    Logout,
+    Cancel,
+}
+
+#[derive(Clone, Copy)]
+pub enum AuthState {
+    Unavailable,
+    Available,
+    Saved,
+}
+
+type PeerState = Result<Peer<RoleClient>, &'static str>;
+
+#[derive(Clone)]
+pub struct Monitor {
+    pub disabled: bool,
+    pub auth: AuthState,
+    state: watch::Receiver<Option<PeerState>>,
+    limit: Duration,
+}
+
+impl Monitor {
+    pub async fn tools(mut self) -> Result<Vec<Tool>, &'static str> {
+        let peer = self
+            .state
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| "disconnected")?
+            .clone()
+            .unwrap()?;
+        timeout(self.limit, peer.list_all_tools())
+            .await
+            .map_err(|_| "timed out")?
+            .map_err(|_| "could not list tools")
+    }
+}
+
 pub struct Mcp {
     root: PathBuf,
     cwd: PathBuf,
     servers: BTreeMap<String, McpServer>,
+    states: BTreeMap<String, watch::Sender<Option<PeerState>>>,
     connections: HashMap<String, Connection>,
     connecting: HashMap<String, AbortOnDropHandle<Result<Connection>>>,
     http: reqwest::Client,
@@ -71,6 +120,19 @@ impl Mcp {
         Ok(Self {
             root,
             cwd,
+            states: servers
+                .iter()
+                .map(|(name, config)| {
+                    let state = if config.enabled == Some(false) {
+                        Some(Err("disabled"))
+                    } else if config.validate().is_err() {
+                        Some(Err("invalid config"))
+                    } else {
+                        None
+                    };
+                    (name.clone(), watch::channel(state).0)
+                })
+                .collect(),
             servers,
             connections: HashMap::new(),
             connecting: HashMap::new(),
@@ -114,17 +176,24 @@ impl Mcp {
                     );
                 }
             }
-            Cli::Login { server } => self.login(&server).await?,
+            Cli::Login { server } => {
+                let signed_in = self
+                    .login(&server, |url| {
+                        println!("Finish signing in to {server} in your browser.");
+                        if open::that_detached(url).is_err() {
+                            println!("Open this URL on this machine: {url}");
+                        }
+                        Ok(())
+                    })?
+                    .await?;
+                if signed_in {
+                    println!("Signed in to {server}.");
+                } else {
+                    println!("{server} allows unauthenticated connections.");
+                }
+            }
             Cli::Logout { server } => {
-                let config = self
-                    .servers
-                    .get(&server)
-                    .with_context(|| format!("Unknown MCP server {server}"))?;
-                let url = config
-                    .url
-                    .as_deref()
-                    .context("Only HTTP MCP servers have OAuth credentials")?;
-                Store::new(&self.root, &server, url).logout().await?;
+                self.logout(&server).await?;
                 println!("Removed saved credentials for {server}.");
             }
         }
@@ -220,6 +289,52 @@ impl Mcp {
         }
     }
 
+    pub fn monitors(&self) -> BTreeMap<String, Monitor> {
+        self.states
+            .iter()
+            .map(|(name, state)| {
+                (
+                    name.clone(),
+                    Monitor {
+                        disabled: self.servers[name].enabled == Some(false),
+                        auth: self.auth_state(name),
+                        state: state.subscribe(),
+                        limit: self.timeout(name),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    pub async fn manage(&mut self, name: &str, action: Action) {
+        let Some(server) = self.servers.get_mut(name) else {
+            return;
+        };
+        match action {
+            Action::Reconnect if server.enabled == Some(false) => return,
+            Action::Reconnect => (),
+            Action::Enable => server.enabled = Some(true),
+            Action::Disable => server.enabled = Some(false),
+        }
+        if let Some(task) = self.connecting.remove(name) {
+            task.abort();
+            if let Ok(Ok(connection)) = task.await {
+                self.connections.insert(name.to_owned(), connection);
+            }
+        }
+        if let Some(mut connection) = self.connections.remove(name) {
+            let _ = connection
+                .service
+                .close_with_timeout(Duration::from_secs(2))
+                .await;
+        }
+        if matches!(action, Action::Disable) {
+            self.states[name].send_replace(Some(Err("disabled")));
+        } else if self.start_connection(name).is_err() {
+            self.states[name].send_replace(Some(Err("invalid config")));
+        }
+    }
+
     pub fn start_connections(&mut self) {
         let names: Vec<_> = self
             .enabled_servers()
@@ -242,12 +357,23 @@ impl Mcp {
         let root = self.root.clone();
         let cwd = self.cwd.clone();
         let http = self.http.clone();
+        let state = self.states[&name].clone();
+        state.send_replace(None);
         let task = tokio::spawn({
             let name = name.clone();
             async move {
-                timeout(limit, Self::connect(&root, &cwd, http, &name, &server))
+                let result = timeout(limit, Self::connect(&root, &cwd, http, &name, &server))
                     .await
-                    .with_context(|| format!("Connecting to MCP server {name} timed out"))?
+                    .with_context(|| format!("Connecting to MCP server {name} timed out"))
+                    .and_then(|result| result);
+                state.send_replace(Some(match &result {
+                    Ok(connection) => Ok(connection.service.peer().clone()),
+                    Err(error) if error.to_string().contains("needs authorization") => {
+                        Err("authentication required")
+                    }
+                    Err(_) => Err("connection failed"),
+                }));
+                result
             }
         });
         self.connecting.insert(name, AbortOnDropHandle::new(task));
@@ -386,44 +512,84 @@ impl Mcp {
         })
     }
 
-    async fn login(&self, name: &str) -> Result<()> {
-        let server = self.server(name)?;
-        let url = server
+    fn auth_state(&self, name: &str) -> AuthState {
+        let server = &self.servers[name];
+        let Some(url) = &server.url else {
+            return AuthState::Unavailable;
+        };
+        if server.has_authorization_header() || server.validate().is_err() {
+            AuthState::Unavailable
+        } else if Store::new(&self.root, name, url).exists() {
+            AuthState::Saved
+        } else {
+            AuthState::Available
+        }
+    }
+
+    pub async fn logout(&self, name: &str) -> Result<()> {
+        let config = self
+            .servers
+            .get(name)
+            .with_context(|| format!("Unknown MCP server {name}"))?;
+        let url = config
             .url
             .as_deref()
+            .context("Only HTTP MCP servers have OAuth credentials")?;
+        Store::new(&self.root, name, url).logout().await
+    }
+
+    pub fn login<F: FnOnce(&str) -> Result<()>>(
+        &self,
+        name: &str,
+        open_browser: F,
+    ) -> Result<impl Future<Output = Result<bool>> + use<F>> {
+        let server = self.server(name)?.clone();
+        let url = server
+            .url
+            .clone()
             .context("OAuth is only available for HTTP MCP servers")?;
         ensure!(
             !server.has_authorization_header(),
             "Remove the Authorization header from {name} before using OAuth"
         );
-
-        let initial = timeout(
-            self.timeout(name),
-            ().serve(StreamableHttpClientTransport::with_client(
-                self.http.clone(),
-                http_config(url, server)?.0,
-            )),
-        )
-        .await
-        .context("Timed out checking MCP authorization")?;
-        let challenge = match initial {
-            Ok(mut service) => {
-                let _ = service.close_with_timeout(Duration::from_secs(2)).await;
-                if server.oauth.is_none() {
-                    println!("{name} allows unauthenticated connections.");
-                    return Ok(());
+        let store = Store::new(&self.root, name, &url);
+        let limit = self.timeout(name);
+        let config = http_config(&url, &server)?.0;
+        let http = self.http.clone();
+        let name = name.to_owned();
+        Ok(async move {
+            let initial = timeout(
+                limit,
+                ().serve(StreamableHttpClientTransport::with_client(http, config)),
+            )
+            .await
+            .context("Timed out checking MCP authorization")?;
+            let challenge = match initial {
+                Ok(mut service) => {
+                    let _ = service.close_with_timeout(Duration::from_secs(2)).await;
+                    if server.oauth.is_none() {
+                        return Ok(false);
+                    }
+                    None
                 }
-                None
-            }
-            Err(error) => Some(
-                error
-                    .auth_challenge()
-                    .context("Server did not offer an OAuth challenge")?
-                    .to_owned(),
-            ),
-        };
-        let store = Store::new(&self.root, name, url);
-        oauth::login(&store, name, url, server.oauth.as_ref(), challenge).await
+                Err(error) => Some(
+                    error
+                        .auth_challenge()
+                        .context("Server did not offer an OAuth challenge")?
+                        .to_owned(),
+                ),
+            };
+            oauth::login(
+                &store,
+                &name,
+                &url,
+                server.oauth.as_ref(),
+                challenge,
+                open_browser,
+            )
+            .await?;
+            Ok(true)
+        })
     }
 
     pub async fn switch_directory(&mut self, cwd: PathBuf) {
