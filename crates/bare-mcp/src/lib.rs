@@ -16,14 +16,14 @@ use clap::Subcommand;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
-use rmcp::ServiceExt;
-use rmcp::model::Tool;
+use rmcp::model::{ProtocolVersion, Tool};
 use rmcp::service::{ClientInitializeError, Peer, RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
 use rmcp::transport::auth::AuthClient;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
+use rmcp::{ClientLifecycleMode, ClientServiceExt};
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -85,6 +85,13 @@ impl Link {
             .service
             .close_with_timeout(Duration::from_secs(2))
             .await;
+    }
+}
+
+fn lifecycle() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(ProtocolVersion::V_2025_11_25),
     }
 }
 
@@ -492,13 +499,22 @@ impl Mcp {
             };
             let service = match manager {
                 Some(manager) => {
-                    ().serve(StreamableHttpClientTransport::with_client(
-                        AuthClient::new(http.clone(), manager),
-                        config,
-                    ))
+                    ().serve_with_lifecycle(
+                        StreamableHttpClientTransport::with_client(
+                            AuthClient::new(http.clone(), manager),
+                            config,
+                        ),
+                        lifecycle(),
+                    )
                     .await
                 }
-                None => ().serve(StreamableHttpClientTransport::with_client(http, config)).await,
+                None => {
+                    ().serve_with_lifecycle(
+                        StreamableHttpClientTransport::with_client(http, config),
+                        lifecycle(),
+                    )
+                    .await
+                }
             }
             .map_err(|error| connection_error(name, error))?;
             return Ok(Connection {
@@ -545,7 +561,10 @@ impl Mcp {
         let group = transport
             .id()
             .map(|id| ProcessGroup(Pid::from_raw(id.cast_signed())));
-        let service = ().serve(transport).await.map_err(|error| connection_error(name, error))?;
+        let service =
+            ().serve_with_lifecycle(transport, lifecycle())
+                .await
+                .map_err(|error| connection_error(name, error))?;
         Ok(Connection {
             service,
             _process: group,
@@ -601,7 +620,10 @@ impl Mcp {
         Ok(async move {
             let initial = timeout(
                 limit,
-                ().serve(StreamableHttpClientTransport::with_client(http, config)),
+                ().serve_with_lifecycle(
+                    StreamableHttpClientTransport::with_client(http, config),
+                    lifecycle(),
+                ),
             )
             .await
             .context("Timed out checking MCP authorization")?;
