@@ -12,6 +12,8 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
+from contextlib import nullcontext
 from threading import Lock
 from pathlib import Path
 
@@ -207,6 +209,29 @@ def monitor(script):
     atexit.register(save_activity)
 
 
+def git_results(trace):
+    # A later command can mask a failed commit or push. Pair Git's own exit
+    # events with its arguments, excluding helpers and hooks spawned by Git.
+    if trace is None:
+        return []
+    data = trace.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        return []
+    pending = {}
+    results = []
+    for line in data.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return []  # Incomplete trace; use the shell status instead.
+        match event:
+            case {"event": "start", "sid": str(sid), "argv": [_, *args]} if "/" not in sid:
+                pending[sid] = args
+            case {"event": "exit", "sid": str(sid), "code": int(code)} if sid in pending:
+                results.append((pending.pop(sid), code))
+    return results
+
+
 def bash(command, capture=True):
     """Run Bash and capture stdout and stderr in stdout unless capture is False."""
     global shell_bytes
@@ -214,8 +239,15 @@ def bash(command, capture=True):
         cwd = os.getcwd()
     except FileNotFoundError:
         cwd = ""
-    with subprocess.Popen(
+    source = os.fsdecode(command) if cwd else ""
+    trace_git = (
+        "git" in source and ("commit" in source or "push" in source)
+        and "GIT_TRACE2_EVENT" not in os.environ
+    )
+    log_file = tempfile.NamedTemporaryFile(dir=artifacts) if trace_git else nullcontext()
+    with log_file as trace, subprocess.Popen(
         ["bash", "-c", command],
+        env={**os.environ, "GIT_TRACE2_EVENT": trace.name} if trace else None,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.STDOUT if capture else None,
@@ -233,10 +265,10 @@ def bash(command, capture=True):
                 output += "\n[Captured output clipped]"
 
         status = process.wait()
-        source = os.fsdecode(command) if cwd else ""
-        shell_bytes += len(source) + len(cwd) + 16
+        git = git_results(trace)
+        shell_bytes += len(source) + len(cwd) + len(json.dumps(git)) + 16
         if shell_bytes <= 1024 * 1024:
-            shell_ops.append((cwd, source, status))
+            shell_ops.append((cwd, source, status, git))
         return subprocess.CompletedProcess(command, status, stdout=output)
 
 

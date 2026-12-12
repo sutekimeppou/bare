@@ -21,7 +21,10 @@ pub enum Action {
 }
 
 #[derive(Deserialize)]
-struct Events(Vec<(String, PathBuf)>, Vec<(PathBuf, String, i32)>);
+struct ShellCall(PathBuf, String, i32, Vec<(Vec<String>, i32)>);
+
+#[derive(Deserialize)]
+struct Events(Vec<(String, PathBuf)>, Vec<ShellCall>);
 
 pub fn collect(dir: &Path, session: &Path) -> Vec<Action> {
     let path = dir.join("activity");
@@ -56,8 +59,26 @@ pub fn collect(dir: &Path, session: &Path) -> Vec<Action> {
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
         .unwrap();
-    for call in commands {
-        shell(&mut parser, call, &session, &mut actions);
+    let mut inferred = Vec::new();
+    for ShellCall(cwd, source, status, git) in commands {
+        shell(&mut parser, (cwd, source, status), &session, &mut inferred);
+        // A trailing command can mask an earlier failure. Prefer Git's own
+        // exit codes for this invocation, keeping any non-Git activity.
+        if !git.is_empty() {
+            inferred.retain(|action| {
+                !matches!(
+                    action,
+                    Action::Git | Action::GitInspect | Action::Commit | Action::Push
+                )
+            });
+            for (args, code) in git {
+                let args: Vec<_> = args.iter().map(String::as_str).collect();
+                if let Some(action) = git_action(&args, Some(code)) {
+                    inferred.push(action);
+                }
+            }
+        }
+        actions.append(&mut inferred);
     }
     actions
 }
@@ -270,7 +291,8 @@ fn git_action(mut args: &[&str], exit: Option<i32>) -> Option<Action> {
             let preview = rest.iter().take_while(|&&arg| arg != "--").any(|arg| {
                 if arg.starts_with("--") {
                     let flag = arg.split('=').next().unwrap_or_default();
-                    "--dry-run".starts_with(flag)
+                    flag == "--help"
+                        || "--dry-run".starts_with(flag)
                         || (*sub == "commit"
                             && ["--short", "--porcelain", "--long", "--null"]
                                 .iter()
