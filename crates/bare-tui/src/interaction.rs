@@ -172,7 +172,7 @@ impl View {
     pub(super) fn extend_selection(&mut self, row: usize, column: usize) {
         if let Some(drag) = &mut self.drag {
             drag.moved |= drag.position != (row, column);
-            if let Some(offset) = self.timeline.offset(row, column) {
+            if let Some(offset) = self.timeline.drag_offset(row, column, drag.position.0) {
                 drag.end = offset;
             }
         }

@@ -332,6 +332,29 @@ impl Timeline {
         self.rows.get(row)?.nearest_text(col, &self.copied)
     }
 
+    pub fn drag_offset(&self, row: usize, col: usize, origin: usize) -> Option<Range<usize>> {
+        if let Some(offset) = self.offset(row, col) {
+            return Some(offset);
+        }
+
+        // In a gap, select through the edge of the nearest text toward the anchor.
+        let mut text = self
+            .rows
+            .get(row.min(origin)..=row.max(origin))?
+            .iter()
+            .flat_map(|row| &row.spans)
+            .filter_map(|span| match &span.text {
+                SpanText::Copied(range) => Some(range),
+                SpanText::Decoration(_) => None,
+            });
+        let edge = if row < origin {
+            text.next()?.start
+        } else {
+            text.next_back()?.end
+        };
+        Some(edge..edge)
+    }
+
     pub fn tool_toggle(&self, row: usize, col: usize) -> Option<ToolToggle> {
         let row = self.rows.get(row)?;
         if let Some((columns, toggle)) = &row.rail_toggle
