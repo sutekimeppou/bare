@@ -114,8 +114,7 @@ impl Renderer<'_> {
             }
             Event::Rule => {
                 self.flush();
-                self.document
-                    .ui(&"─".repeat(self.columns.min(24)), border());
+                self.document.ui(&"─".repeat(self.columns), border());
             }
             _ => {}
         }
