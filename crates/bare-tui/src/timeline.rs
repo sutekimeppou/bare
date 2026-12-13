@@ -121,32 +121,41 @@ impl Row {
         }
     }
 
-    fn nearest_text(&self, column: usize, copied: &str) -> Option<Range<usize>> {
+    fn text_in_columns(&self, columns: Range<usize>, copied: &str) -> Option<Range<usize>> {
         let mut x = 0;
-        let mut best = None;
-        let mut distance = usize::MAX;
+        let mut start = None;
+        let mut end = 0;
         for span in &self.spans {
+            if x >= columns.end {
+                break;
+            }
+            let left = x;
+            x += span.width;
             let SpanText::Copied(range) = &span.text else {
-                x += span.width;
                 continue;
             };
+            if x <= columns.start {
+                continue;
+            }
+            if left >= columns.start && x <= columns.end {
+                start.get_or_insert(range.start);
+                end = range.end;
+                continue;
+            }
+            let mut cell = left;
             for (offset, grapheme) in copied[range.clone()].grapheme_indices(true) {
+                if cell >= columns.end {
+                    break;
+                }
                 let width = grapheme_width(grapheme);
-                if width == 0 {
-                    continue;
+                cell += width;
+                if width > 0 && cell > columns.start {
+                    start.get_or_insert(range.start + offset);
+                    end = range.start + offset + grapheme.len();
                 }
-                let away = column.abs_diff(column.clamp(x, x + width - 1));
-                if away < distance {
-                    distance = away;
-                    best = Some(range.start + offset..range.start + offset + grapheme.len());
-                }
-                if away == 0 {
-                    return best;
-                }
-                x += width;
             }
         }
-        best
+        start.map(|start| start..end)
     }
 
     pub fn selection_changed(
@@ -328,31 +337,30 @@ impl Timeline {
         }
     }
 
-    pub fn offset(&self, row: usize, col: usize) -> Option<Range<usize>> {
-        self.rows.get(row)?.nearest_text(col, &self.copied)
-    }
-
-    pub fn drag_offset(&self, row: usize, col: usize, origin: usize) -> Option<Range<usize>> {
-        if let Some(offset) = self.offset(row, col) {
-            return Some(offset);
-        }
-
-        // In a gap, select through the edge of the nearest text toward the anchor.
-        let mut text = self
+    pub fn selection(
+        &self,
+        anchor: (usize, usize),
+        pointer: (usize, usize),
+    ) -> Option<Range<usize>> {
+        let (top, left) = anchor.min(pointer);
+        let (bottom, right) = anchor.max(pointer);
+        // Clip to the drag first, then find selectable text inward from both edges.
+        let mut rows = self
             .rows
-            .get(row.min(origin)..=row.max(origin))?
             .iter()
-            .flat_map(|row| &row.spans)
-            .filter_map(|span| match &span.text {
-                SpanText::Copied(range) => Some(range),
-                SpanText::Decoration(_) => None,
+            .enumerate()
+            .take(bottom + 1)
+            .skip(top)
+            .filter_map(|(y, row)| {
+                let start = if y == top { left } else { 0 };
+                let end = if y == bottom { right + 1 } else { usize::MAX };
+                row.text_in_columns(start..end, &self.copied)
             });
-        let edge = if row < origin {
-            text.next()?.start
-        } else {
-            text.next_back()?.end
+        let first = rows.next()?;
+        let Some(last) = rows.next_back() else {
+            return Some(first);
         };
-        Some(edge..edge)
+        Some(first.start.min(last.start)..first.end.max(last.end))
     }
 
     pub fn tool_toggle(&self, row: usize, col: usize) -> Option<ToolToggle> {

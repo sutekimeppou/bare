@@ -1,7 +1,7 @@
 use super::{
     Command, Composer, Context, DOUBLE_ESCAPE, Drag, Entry, Event, ImageSource, Instant, KeyCode,
     KeyEvent, KeyEventKind, KeyModifiers, Link, MouseButton, MouseEvent, MouseEventKind, Path,
-    Prompt, Result, SmoothScroll, View, attachments, bail, clean, copy_to_clipboard,
+    Prompt, Range, Result, SmoothScroll, View, attachments, bail, clean, copy_to_clipboard,
 };
 impl View {
     pub(super) fn on_input(
@@ -169,11 +169,15 @@ impl View {
         (top <= self.max_scroll).then_some((top, row, column))
     }
 
+    pub(super) fn selection(&self) -> Option<&Range<usize>> {
+        self.drag.as_ref()?.selection.as_ref()
+    }
+
     pub(super) fn extend_selection(&mut self, row: usize, column: usize) {
         if let Some(drag) = &mut self.drag {
             drag.moved |= drag.position != (row, column);
-            if let Some(offset) = self.timeline.drag_offset(row, column, drag.position.0) {
-                drag.end = offset;
+            if drag.moved {
+                drag.selection = self.timeline.selection(drag.position, (row, column));
             }
         }
     }
@@ -202,11 +206,10 @@ impl View {
                 {
                     self.pressed_tool = Some((row, column, toggle));
                 }
-                if in_chat && let Some(offset) = self.timeline.offset(row, column) {
+                if in_chat {
                     self.drag = Some(Drag {
-                        origin: offset.clone(),
-                        end: offset,
                         position: (row, column),
+                        selection: None,
                         moved: false,
                         edge: None,
                     });
@@ -241,16 +244,19 @@ impl View {
                     self.toggle_tool(toggle);
                     self.drag = None;
                     self.top = Some(smooth_scroll.hold_position().unwrap_or(self.scroll));
-                } else if selecting && self.drag.as_ref().is_some_and(|drag| drag.moved) {
-                    self.copy_selection();
-                } else if selecting
-                    && let Some(drag) = &self.drag
-                    && in_chat
-                    && drag.position == (row, column)
-                    && let Some(Link::File(path)) = self.timeline.link(row, column)
-                    && let Err(error) = open_file_link(&self.info.cwd, path)
-                {
-                    self.flash = Some(error.to_string());
+                } else if selecting {
+                    // The release can arrive in a different cell than the last drag event.
+                    if in_chat {
+                        self.extend_selection(row, column);
+                    }
+                    if self.drag.as_ref().is_some_and(|drag| drag.moved) {
+                        self.copy_selection();
+                    } else if in_chat
+                        && let Some(Link::File(path)) = self.timeline.link(row, column)
+                        && let Err(error) = open_file_link(&self.info.cwd, path)
+                    {
+                        self.flash = Some(error.to_string());
+                    }
                 }
             }
             _ => {}
@@ -258,7 +264,7 @@ impl View {
     }
 
     fn copy_selection(&mut self) {
-        let Some(range) = self.drag.as_ref().and_then(Drag::range) else {
+        let Some(range) = self.selection().cloned() else {
             return;
         };
         let Some(text) = self.timeline.copied.get(range) else {

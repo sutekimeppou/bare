@@ -122,10 +122,11 @@ impl View {
         let changes_selection = dragging
             || (selection_enabled
                 && matches!(
-                    &event, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    &event, Event::Mouse(mouse) if matches!(mouse.kind,
+                        MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left))
                 ));
         let previous_selection = if changes_selection {
-            self.drag.as_ref().and_then(Drag::range)
+            self.selection().cloned()
         } else {
             None
         };
@@ -312,9 +313,9 @@ impl View {
         terminal: &mut Screen,
         before: Option<&Range<usize>>,
     ) -> io::Result<()> {
-        let after = self.drag.as_ref().and_then(Drag::range);
+        let after = self.selection();
         let chat = self.chat;
-        if chat.is_empty() || before == after.as_ref() {
+        if chat.is_empty() || before == after {
             return Ok(());
         }
 
@@ -326,7 +327,7 @@ impl View {
             .skip(first)
             .take(usize::from(chat.height))
             .enumerate()
-            .filter(|(_, row)| row.selection_changed(before, after.as_ref()));
+            .filter(|(_, row)| row.selection_changed(before, after));
         let Some((start, _)) = changed.next() else {
             return Ok(());
         };
@@ -451,7 +452,7 @@ impl View {
             return;
         }
 
-        let selection = self.drag.as_ref().and_then(Drag::range);
+        let selection = self.selection();
         for (y, row) in (area.top()..area.bottom()).zip(self.timeline.rows.iter().skip(first)) {
             let start = buffer.index_of(area.x, y);
             let row_links = &mut links[start..start + usize::from(area.width)];
@@ -460,7 +461,7 @@ impl View {
                 Rect::new(area.x, y, area.width, 1),
                 row_links,
                 &self.timeline.copied,
-                selection.as_ref(),
+                selection,
             );
         }
     }

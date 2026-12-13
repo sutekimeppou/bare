@@ -166,18 +166,10 @@ fn terminal_disconnected() -> Result<bool> {
 }
 
 struct Drag {
-    origin: Range<usize>,
-    end: Range<usize>,
     position: (usize, usize),
+    selection: Option<Range<usize>>,
     moved: bool,
     edge: Option<(isize, usize)>,
-}
-
-impl Drag {
-    fn range(&self) -> Option<Range<usize>> {
-        self.moved
-            .then(|| self.origin.start.min(self.end.start)..self.origin.end.max(self.end.end))
-    }
 }
 
 #[derive(Clone, Copy)]
