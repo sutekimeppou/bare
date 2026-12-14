@@ -295,9 +295,8 @@ impl Composer {
         if area.is_empty() {
             return None;
         }
-        frame
-            .buffer_mut()
-            .set_style(area, Style::default().bg(BACKGROUND));
+        let background = Style::default().bg(BACKGROUND);
+        frame.buffer_mut().set_style(area, background);
 
         let extra_row = self.needs_cursor_row(area.width);
         let text_area = Rect {
@@ -308,6 +307,7 @@ impl Composer {
             frame.render_widget(&self.input, text_area);
             if self.keep_cursor_context(text_area.height) {
                 frame.render_widget(Clear, text_area);
+                frame.buffer_mut().set_style(text_area, background);
                 frame.render_widget(&self.input, text_area);
             }
             self.color_markers(frame.buffer_mut(), text_area);
