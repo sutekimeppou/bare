@@ -1,7 +1,8 @@
 use super::Agent;
+use crate::bridge::Bridge;
 use crate::session::WorkingCopy;
 use anyhow::{Context, Result, ensure};
-use bare_mcp::{Bridge, Mcp};
+use bare_mcp::Mcp;
 use bare_proto::{BackgroundTask, Entry, Event, Steering};
 use bare_runtime::{Capture, Execution, ToolResult};
 use serde::Deserialize;
@@ -109,7 +110,7 @@ impl Worker {
             result = worker => result?,
             result = bridge.serve(&self.mcp, &mut calls) => {
                 result?;
-                anyhow::bail!("MCP bridge stopped")
+                anyhow::bail!("Python bridge stopped")
             }
         };
         result.mcp_calls = calls;

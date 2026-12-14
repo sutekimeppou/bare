@@ -3,6 +3,7 @@
     reason = "Internal workspace APIs; repository policy excludes documentation"
 )]
 mod agent;
+mod bridge;
 pub mod config;
 pub mod openai;
 mod resources;

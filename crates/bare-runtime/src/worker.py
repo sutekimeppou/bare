@@ -21,7 +21,7 @@ artifacts = Path(sys.argv[1])
 image_count = 0
 staged_image_bytes = 0
 image_lock = Lock()
-mcp_socket = sys.argv[2]
+bridge_socket = sys.argv[2]
 IMAGE_SOURCE_LIMIT = int(sys.argv[3])
 IMAGE_STAGING_LIMIT = int(sys.argv[4])
 STORE_VALUE_LIMIT = int(sys.argv[5])
@@ -287,7 +287,7 @@ class Mcp:
     """Discover and call MCP tools through Bare."""
 
     def servers(self):
-        if not mcp_socket:
+        if not bridge_socket:
             return []
         return self._request("servers")
 
@@ -316,27 +316,31 @@ class Mcp:
 
     @staticmethod
     def _request(method, **fields):
-        if not mcp_socket:
+        if not bridge_socket:
             raise RuntimeError("No MCP servers are enabled in Bare's config.json")
         payload = json.dumps({"method": method, **fields}).encode("utf-8")
         if len(payload) > 256 * 1024:
             raise ValueError("MCP request exceeded 256 KiB")
 
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
-            peer.connect(mcp_socket)
-            peer.sendall(struct.pack("!I", len(payload)) + payload)
-            with peer.makefile("rb") as stream:
-                header = stream.read(4)
-                if len(header) != 4:
-                    raise RuntimeError("Bare closed the MCP connection")
-                size = struct.unpack("!I", header)[0]
-                if size > 8 * 1024 * 1024:
-                    raise RuntimeError("MCP response exceeded 8 MiB")
-                reply = json.loads(stream.read(size))
+        return _rpc(b"M", payload)
 
-        if "error" in reply:
-            raise RuntimeError(reply["error"])
-        return reply["result"]
+
+def _rpc(kind, payload):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.connect(bridge_socket)
+        peer.sendall(kind + struct.pack("!I", len(payload)) + payload)
+        with peer.makefile("rb") as stream:
+            header = stream.read(4)
+            if len(header) != 4:
+                raise RuntimeError("Bare closed the bridge connection")
+            size = struct.unpack("!I", header)[0]
+            if size > 8 * 1024 * 1024:
+                raise RuntimeError("Bridge response exceeded 8 MiB")
+            reply = json.loads(stream.read(size))
+
+    if "error" in reply:
+        raise RuntimeError(reply["error"])
+    return reply["result"]
 
 
 def yield_control():

@@ -37,7 +37,7 @@ pub use bare_proto::mcp::{Action, AuthAction, AuthState};
 use bare_proto::{McpServer, mcp::McpServerView};
 use oauth::Store;
 
-pub use bridge::Bridge;
+pub use bridge::{Request, dispatch};
 
 #[derive(Subcommand)]
 pub enum Cli {
