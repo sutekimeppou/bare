@@ -60,6 +60,25 @@ impl Composer {
         self.snap_cursor(true);
     }
 
+    pub fn paste(&mut self, text: &str) {
+        let DataCursor(row, column) = self.input.cursor();
+        let (row, column) = self
+            .input
+            .selection_range()
+            .map_or((row, column), |(start, _)| start);
+        if column >= 2 && self.lines()[row].starts_with("> ") && text.contains('\n') {
+            let body = text
+                .strip_suffix('\n')
+                .filter(|s| !s.is_empty())
+                .unwrap_or(text);
+            let mut quoted = body.replace('\n', "\n> ");
+            quoted.push_str("\n\n");
+            self.insert_str(quoted);
+        } else {
+            self.insert_str(text);
+        }
+    }
+
     pub fn insert_newline(&mut self) {
         self.input.insert_newline();
     }

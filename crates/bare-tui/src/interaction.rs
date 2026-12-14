@@ -291,7 +291,7 @@ impl View {
             self.request_image(ImageSource::File(path));
         } else {
             self.composer
-                .insert_str(clean(&text.replace("\r\n", "\n").replace('\r', "\n")));
+                .paste(&clean(&text.replace("\r\n", "\n").replace('\r', "\n")));
         }
     }
 
