@@ -92,7 +92,7 @@ impl Resources {
 
     pub fn append_instructions(&self, prompt: &mut String) {
         if !self.instructions.is_empty() {
-            prompt.push_str("\n\nInstructions are listed from broadest to most specific. Instructions in Bare's home directory apply globally. Project files apply to their directory and descendants. Check for additional AGENTS.md files in subdirectories before working there.\n");
+            prompt.push_str("\n\nInstructions are listed from broadest to most specific. Instructions in Bare's home directory apply globally. Project files apply to their directory and descendants.\n");
             for (path, text) in &self.instructions {
                 let _ = write!(prompt, "\n# {}\n\n{}\n", path.display(), text.trim());
             }
@@ -100,7 +100,7 @@ impl Resources {
 
         let mut available = self.skills().filter(|skill| !skill.manual_only).peekable();
         if available.peek().is_some() {
-            prompt.push_str("\n\nAvailable skills: when a skill matches the task, read its SKILL.md through Python before following it. Resolve its relative paths from the skill directory.\n");
+            prompt.push_str("\n\nAvailable skills (paths are relative to each skill directory):\n");
             for skill in available {
                 let _ = writeln!(
                     prompt,

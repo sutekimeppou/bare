@@ -710,9 +710,7 @@ impl Agent {
         let prompt = format!(
             "The current working directory is {}. The user can see your replies and activity summaries. \
              Python is available for local work. Each Python call starts a fresh process.\n\n\
-             You are responsible for managing your context. Edit the JSON file at `transcript` (a Python pathlib.Path) in a foreground call. This private copy is applied only on success if the transcript has not changed. Do not yield while editing. \
-             Prune or summarize when tool outputs consume a substantial portion of your context or as \
-             context usage approaches 85–90%.\n\n\
+             To edit context, modify the JSON file at `transcript` (a Python pathlib.Path) in a foreground call. This private copy is applied only on success if the transcript has not changed.\n\n\
              To add an image, call image(path), or add an input_image part with a data URL to a user message's \
              content array in the transcript.",
             self.chat.session.info.cwd.display(),
@@ -721,7 +719,7 @@ impl Agent {
             prompt
         } else {
             format!(
-                "{prompt}\n\nMCP is available inside Python: use mcp.servers() to list servers, mcp.tools(server, query=None) to find tools by name or description, mcp.describe(server, tool) for its schema, and mcp.call(server, tool, arguments={{}}) to call it. Call returns the MCP result as a dict. Print only what you need."
+                "{prompt}\n\nMCP is available inside Python: use mcp.servers() to list servers, mcp.tools(server, query=None) to find tools by name or description, mcp.describe(server, tool) for its schema, and mcp.call(server, tool, arguments={{}}) to call it. Call returns the MCP result as a dict."
             )
         };
         prompt.push_str("\n\n");
