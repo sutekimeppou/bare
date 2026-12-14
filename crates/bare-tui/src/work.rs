@@ -431,6 +431,7 @@ fn activity_counts(entries: &[Entry]) -> (Vec<(Item<'_>, u64)>, bool) {
                 Action::Read(id) => add(Item::Read, u64::from(reads.insert(id))),
                 Action::Edit(id) => add(Item::Edited, u64::from(edits.insert(id))),
                 Action::Search => add(Item::Frequency("searched"), 1),
+                Action::Classify(count) => add(Item::Frequency("classified"), *count),
                 Action::GitInspect => inspected_git = true,
                 Action::Git => add(Item::Ran("Git command"), 1),
                 Action::Commit => add(Item::Outcome("committed"), 1),

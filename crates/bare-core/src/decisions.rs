@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -20,6 +21,7 @@ pub(crate) struct Decisions {
 pub(crate) struct DecisionCalls<'a> {
     provider: &'a Decisions,
     authorization: OnceCell<Result<HeaderValue>>,
+    completed: AtomicU64,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +164,7 @@ impl Decisions {
         DecisionCalls {
             provider: self,
             authorization: OnceCell::new(),
+            completed: AtomicU64::new(0),
         }
     }
 
@@ -205,6 +208,10 @@ impl Decisions {
 }
 
 impl DecisionCalls<'_> {
+    pub fn completed(self) -> u64 {
+        self.completed.into_inner()
+    }
+
     pub async fn classify(&self, request: Request) -> Result<Value> {
         ensure!(
             self.provider.models.contains(&request.model),
@@ -252,7 +259,9 @@ impl DecisionCalls<'_> {
             .json()
             .await
             .context("Invalid OpenAI Decisions response")?;
-        response.result(&request)
+        let result = response.result(&request)?;
+        self.completed.fetch_add(1, Ordering::Relaxed);
+        Ok(result)
     }
 }
 

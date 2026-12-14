@@ -190,6 +190,7 @@ pub enum Action {
     Read(u64),
     Edit(u64),
     Search,
+    Classify(u64),
     GitInspect,
     Git,
     Commit,

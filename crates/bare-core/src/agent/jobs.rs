@@ -107,14 +107,21 @@ impl Worker {
         let Some(bridge) = &self.bridge else {
             return worker.await;
         };
+        let decisions = self.decisions.as_deref().map(Decisions::calls);
         let mut calls = BTreeMap::new();
         let mut result = tokio::select! {
             result = worker => result?,
-            result = bridge.serve(&self.mcp, self.decisions.as_deref(), &mut calls) => {
+            result = bridge.serve(&self.mcp, decisions.as_ref(), &mut calls) => {
                 result?;
                 anyhow::bail!("Python bridge stopped")
             }
         };
+        if let Some(decisions) = decisions {
+            let count = decisions.completed();
+            if count > 0 {
+                result.actions.push(bare_proto::Action::Classify(count));
+            }
+        }
         result.mcp_calls = calls;
         Ok(result)
     }

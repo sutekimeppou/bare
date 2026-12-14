@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 
-use crate::decisions::{DecisionCalls, Decisions};
+use crate::decisions::DecisionCalls;
 
 const MAX_PEERS: usize = 8;
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
@@ -43,17 +43,16 @@ impl Bridge {
     pub async fn serve(
         &self,
         mcp: &Mutex<Mcp>,
-        decisions: Option<&Decisions>,
+        decisions: Option<&DecisionCalls<'_>>,
         calls: &mut BTreeMap<String, usize>,
     ) -> Result<()> {
-        let decisions = decisions.map(Decisions::calls);
         let calls = std::sync::Mutex::new(calls);
         let mut peers = FuturesUnordered::new();
         loop {
             tokio::select! {
                 incoming = self.listener.accept(), if peers.len() < MAX_PEERS => {
                     let (peer, _) = incoming?;
-                    peers.push(serve_peer(peer, mcp, decisions.as_ref(), &calls));
+                    peers.push(serve_peer(peer, mcp, decisions, &calls));
                 }
                 _ = peers.next(), if !peers.is_empty() => {}
             }
