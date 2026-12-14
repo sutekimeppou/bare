@@ -126,7 +126,9 @@ impl View {
             (KeyCode::End, KeyModifiers::CONTROL) => self.top = None,
             (direction @ (KeyCode::Up | KeyCode::Down), KeyModifiers::NONE) => {
                 let up = direction == KeyCode::Up;
-                if self.recalled.is_some() || !self.composer.vertical(up) {
+                if self.recalled.is_some()
+                    || (!self.composer.vertical(up) && key.kind == KeyEventKind::Press)
+                {
                     self.recall(up);
                 }
             }

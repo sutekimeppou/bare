@@ -99,7 +99,10 @@ pub async fn run(mut view: View, events: UnboundedReceiver<agent::Event>) -> Res
             terminal.backend(),
             EnableBracketedPaste,
             EnableMouseCapture,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+            )
         )?;
         view.run(
             &mut terminal,
