@@ -5,6 +5,7 @@
 mod agent;
 mod bridge;
 pub mod config;
+mod decisions;
 pub mod openai;
 mod resources;
 pub mod session;

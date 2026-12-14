@@ -22,6 +22,7 @@ image_count = 0
 staged_image_bytes = 0
 image_lock = Lock()
 bridge_socket = sys.argv[2]
+has_decisions = sys.argv[9:] == ["classify"]
 IMAGE_SOURCE_LIMIT = int(sys.argv[3])
 IMAGE_STAGING_LIMIT = int(sys.argv[4])
 STORE_VALUE_LIMIT = int(sys.argv[5])
@@ -325,6 +326,18 @@ class Mcp:
         return _rpc(b"M", payload)
 
 
+def classify(model, state, questions):
+    if not isinstance(state, dict) or not isinstance(questions, dict):
+        raise TypeError("state and questions must be dicts")
+    payload = json.dumps(
+        {"model": model, "state": state, "questions": questions},
+        ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+    ).encode("utf-8")
+    if len(payload) > 16 * 1024 * 1024:
+        raise ValueError("Decision request exceeded 16 MiB")
+    return _rpc(b"D", payload)
+
+
 def _rpc(kind, payload):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         peer.connect(bridge_socket)
@@ -363,6 +376,7 @@ pending = eval(
         "transcript": transcript,
         "image": image,
         "mcp": Mcp(),
+        **({"classify": classify} if has_decisions else {}),
         "store": store,
         "load": load,
     },

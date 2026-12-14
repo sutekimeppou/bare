@@ -10,6 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 
+use crate::decisions::{DecisionCalls, Decisions};
+
 const MAX_PEERS: usize = 8;
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 
@@ -38,14 +40,20 @@ impl Bridge {
         &self.path
     }
 
-    pub async fn serve(&self, mcp: &Mutex<Mcp>, calls: &mut BTreeMap<String, usize>) -> Result<()> {
+    pub async fn serve(
+        &self,
+        mcp: &Mutex<Mcp>,
+        decisions: Option<&Decisions>,
+        calls: &mut BTreeMap<String, usize>,
+    ) -> Result<()> {
+        let decisions = decisions.map(Decisions::calls);
         let calls = std::sync::Mutex::new(calls);
         let mut peers = FuturesUnordered::new();
         loop {
             tokio::select! {
                 incoming = self.listener.accept(), if peers.len() < MAX_PEERS => {
                     let (peer, _) = incoming?;
-                    peers.push(serve_peer(peer, mcp, &calls));
+                    peers.push(serve_peer(peer, mcp, decisions.as_ref(), &calls));
                 }
                 _ = peers.next(), if !peers.is_empty() => {}
             }
@@ -56,9 +64,10 @@ impl Bridge {
 async fn serve_peer(
     mut peer: UnixStream,
     mcp: &Mutex<Mcp>,
+    decisions: Option<&DecisionCalls<'_>>,
     calls: &std::sync::Mutex<&mut BTreeMap<String, usize>>,
 ) {
-    let response = match dispatch(&mut peer, mcp, calls).await {
+    let response = match dispatch(&mut peer, mcp, decisions, calls).await {
         Ok(value) => json!({"result": value}),
         Err(error) => json!({"error": format!("{error:#}")}),
     };
@@ -80,15 +89,23 @@ async fn serve_peer(
 async fn dispatch(
     peer: &mut UnixStream,
     mcp: &Mutex<Mcp>,
+    decisions: Option<&DecisionCalls<'_>>,
     calls: &std::sync::Mutex<&mut BTreeMap<String, usize>>,
 ) -> Result<Value> {
     let kind = peer.read_u8().await?;
     let size = peer.read_u32().await? as usize;
     match kind {
         b'M' => ensure!(size <= 256 * 1024, "MCP request exceeded 256 KiB"),
+        b'D' => ensure!(size <= 16 * 1024 * 1024, "Decision request exceeded 16 MiB"),
         _ => anyhow::bail!("Unknown Python bridge request"),
     }
     let mut buffer = vec![0; size];
     peer.read_exact(&mut buffer).await?;
+    if kind == b'D' {
+        return decisions
+            .context("No decision models configured")?
+            .classify(serde_json::from_slice(&buffer)?)
+            .await;
+    }
     bare_mcp::dispatch(serde_json::from_slice(&buffer)?, mcp, calls).await
 }

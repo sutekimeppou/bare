@@ -21,10 +21,10 @@ pub enum Cli {
     },
 }
 
-pub async fn cli(root: &Path, command: Cli) -> Result<()> {
+pub async fn cli(root: &Path, command: Cli, hidden_env: Option<&str>) -> Result<()> {
     let Cli::Add { packages } = command;
-    let interpreter = interpreter(root).await?;
-    let status = uv(root)
+    let interpreter = interpreter(root, hidden_env).await?;
+    let status = uv(root, hidden_env)
         .await?
         .args(["pip", "install", "--only-binary", ":all:", "--python"])
         .arg(interpreter)
@@ -37,13 +37,13 @@ pub async fn cli(root: &Path, command: Cli) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn interpreter(root: &Path) -> Result<PathBuf> {
+pub(super) async fn interpreter(root: &Path, hidden_env: Option<&str>) -> Result<PathBuf> {
     let runtime = root.join(format!("python-{VERSION}"));
     let executable = runtime.join("bin/python3");
     if !executable.is_file() {
         let staging = tempfile::tempdir_in(root)?;
         let env = staging.path().join("venv");
-        let output = uv(root)
+        let output = uv(root, hidden_env)
             .await?
             .args([
                 "venv",
@@ -72,7 +72,7 @@ pub(super) async fn interpreter(root: &Path) -> Result<PathBuf> {
     Ok(executable)
 }
 
-async fn uv(root: &Path) -> Result<Command> {
+async fn uv(root: &Path, hidden_env: Option<&str>) -> Result<Command> {
     let (target, checksum) = build()?;
     let runtime = root.join(format!("uv-{UV}-{target}"));
     let executable = runtime.join("uv");
@@ -80,6 +80,9 @@ async fn uv(root: &Path) -> Result<Command> {
         install(root.to_path_buf(), runtime, target, checksum).await?;
     }
     let mut command = Command::new(executable);
+    if let Some(name) = hidden_env {
+        command.env_remove(name);
+    }
     for (key, _) in std::env::vars_os() {
         if key.as_encoded_bytes().starts_with(b"UV_") {
             command.env_remove(key);

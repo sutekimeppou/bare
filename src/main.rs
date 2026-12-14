@@ -64,13 +64,18 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let config = config::load(&root)?;
+    let key_env = config
+        .decision_models
+        .openai
+        .as_ref()
+        .and_then(|p| p.api_key_env.as_deref());
     if let Some(Command::Python(command)) = args.command {
-        return runner::python_cli(&root, command).await;
+        return runner::python_cli(&root, command, key_env).await;
     }
 
-    let config = config::load(&root)?;
     if let Some(Command::Mcp(command)) = args.command {
-        return mcp::Mcp::new(root, std::env::current_dir()?, config.mcp_servers)?
+        return mcp::Mcp::new(root, std::env::current_dir()?, config.mcp_servers, key_env)?
             .cli(command)
             .await;
     }

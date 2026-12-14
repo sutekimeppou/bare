@@ -49,8 +49,24 @@ pub struct ModelSettings {
 pub struct Config {
     #[serde(default)]
     pub model_settings: BTreeMap<String, ModelSettings>,
+    #[serde(default)]
+    pub decision_models: DecisionModels,
     #[serde(default, rename = "mcpServers")]
     pub mcp_servers: BTreeMap<String, McpServer>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionModels {
+    pub openai: Option<DecisionProvider>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionProvider {
+    pub api_key_env: Option<String>,
+    pub api_key_command: Option<Vec<String>>,
+    pub models: Vec<String>,
 }
 
 #[derive(Clone, Deserialize)]

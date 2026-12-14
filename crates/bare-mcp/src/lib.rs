@@ -152,6 +152,7 @@ async fn ready(mut state: watch::Receiver<Option<PeerState>>) -> Result<Arc<Clie
 
 pub struct Mcp {
     generation: u64,
+    hidden_env: Option<String>,
     root: PathBuf,
     cwd: PathBuf,
     servers: BTreeMap<String, McpServer>,
@@ -161,10 +162,16 @@ pub struct Mcp {
 }
 
 impl Mcp {
-    pub fn new(root: PathBuf, cwd: PathBuf, servers: BTreeMap<String, McpServer>) -> Result<Self> {
+    pub fn new(
+        root: PathBuf,
+        cwd: PathBuf,
+        servers: BTreeMap<String, McpServer>,
+        hidden_env: Option<&str>,
+    ) -> Result<Self> {
         let http = http_client(HeaderMap::new())?;
         Ok(Self {
             generation: 0,
+            hidden_env: hidden_env.map(str::to_owned),
             root,
             cwd,
             states: servers
@@ -420,6 +427,7 @@ impl Mcp {
         let root = self.root.clone();
         let cwd = self.cwd.clone();
         let http = self.http.clone();
+        let hidden_env = self.hidden_env.clone();
         let state = self.states[&name].clone();
         state.send_replace(None);
         let task = tokio::spawn({
@@ -427,7 +435,15 @@ impl Mcp {
             async move {
                 let result = timeout(
                     limit,
-                    Self::connect(&root, &cwd, http, &name, &server, limit),
+                    Self::connect(
+                        &root,
+                        &cwd,
+                        http,
+                        &name,
+                        &server,
+                        limit,
+                        hidden_env.as_deref(),
+                    ),
                 )
                 .await
                 .with_context(|| format!("Connecting to MCP server {name} timed out"))
@@ -491,6 +507,7 @@ impl Mcp {
         name: &str,
         server: &McpServer,
         limit: Duration,
+        hidden_env: Option<&str>,
     ) -> Result<Connection> {
         if let Some(url) = &server.url {
             let (config, authorization) = http_config(url, server)?;
@@ -543,6 +560,9 @@ impl Mcp {
         command
             .env_remove("OPENAI_API_KEY")
             .env_remove("OPENAI_ACCESS_TOKEN");
+        if let Some(name) = hidden_env {
+            command.env_remove(name);
+        }
         for (key, value) in &server.env {
             command.env(key, expand_env(value)?);
         }

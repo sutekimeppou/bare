@@ -91,6 +91,7 @@ impl ToolResult {
 }
 
 pub struct Execution {
+    pub classify: bool,
     pub code: String,
     pub capture: Arc<Capture>,
     pub python_store: Option<String>,
@@ -138,8 +139,10 @@ pub async fn run(
     transcript: PathBuf,
     cancel: &CancellationToken,
     socket: Option<&Path>,
+    decision_key_env: Option<&str>,
 ) -> Result<ToolResult> {
     let Execution {
+        classify,
         code,
         capture,
         python_store,
@@ -149,7 +152,7 @@ pub async fn run(
         () = cancel.cancelled() => {
             return Ok(ToolResult::message("Skipped Python", "Interrupted before execution."));
         }
-        result = python::interpreter(root) => result?,
+        result = python::interpreter(root, decision_key_env) => result?,
     };
 
     let artifacts = tempfile::tempdir()?;
@@ -159,6 +162,12 @@ pub async fn run(
 
     let marker = uuid::Uuid::new_v4().to_string();
     let mut command = worker_command(interpreter, artifacts.path(), socket, &marker, &transcript);
+    if let Some(name) = decision_key_env {
+        command.env_remove(name);
+    }
+    if classify {
+        command.arg("classify");
+    }
     command.current_dir(cwd).env("BARE_HOME", root);
     let mut child = command
         .spawn()

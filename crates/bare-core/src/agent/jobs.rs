@@ -1,6 +1,6 @@
 use super::Agent;
-use crate::bridge::Bridge;
 use crate::session::WorkingCopy;
+use crate::{bridge::Bridge, decisions::Decisions};
 use anyhow::{Context, Result, ensure};
 use bare_mcp::Mcp;
 use bare_proto::{BackgroundTask, Entry, Event, Steering};
@@ -89,6 +89,7 @@ struct Worker {
     transcript: PathBuf,
     cancel: CancellationToken,
     mcp: Arc<Mutex<Mcp>>,
+    decisions: Option<Arc<Decisions>>,
     bridge: Option<Bridge>,
 }
 
@@ -101,6 +102,7 @@ impl Worker {
             self.transcript,
             &self.cancel,
             self.bridge.as_ref().map(Bridge::path),
+            self.decisions.as_ref().and_then(|d| d.key_env.as_deref()),
         );
         let Some(bridge) = &self.bridge else {
             return worker.await;
@@ -108,7 +110,7 @@ impl Worker {
         let mut calls = BTreeMap::new();
         let mut result = tokio::select! {
             result = worker => result?,
-            result = bridge.serve(&self.mcp, &mut calls) => {
+            result = bridge.serve(&self.mcp, self.decisions.as_deref(), &mut calls) => {
                 result?;
                 anyhow::bail!("Python bridge stopped")
             }
@@ -132,13 +134,17 @@ impl Agent {
                 code: code.clone(),
                 capture: capture.clone(),
                 python_store: self.chat.python_store.clone(),
+                classify: self.decisions.is_some(),
             },
             cwd: self.chat.session.info.cwd.clone(),
             root: self.root.clone(),
             transcript: transcript.path(),
             cancel: cancel.clone(),
             mcp: self.mcp.clone(),
-            bridge: self.has_mcp.then(Bridge::bind).transpose()?,
+            decisions: self.decisions.clone(),
+            bridge: (self.has_mcp || self.decisions.is_some())
+                .then(Bridge::bind)
+                .transpose()?,
         };
         self.jobs.next_id += 1;
         let id = self.jobs.next_id;

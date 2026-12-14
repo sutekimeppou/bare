@@ -38,6 +38,40 @@ pub fn load(root: &Path) -> Result<Config> {
         );
     }
 
+    if let Some(provider) = &config.decision_models.openai {
+        match (&provider.api_key_env, &provider.api_key_command) {
+            (Some(name), None) => ensure!(
+                !name.is_empty()
+                    && !name.contains(['=', '\0'])
+                    && !name.chars().any(char::is_whitespace),
+                "Invalid decision_models.openai.api_key_env in {}",
+                path.display()
+            ),
+            (None, Some(command)) => ensure!(
+                command
+                    .first()
+                    .is_some_and(|program| !program.trim().is_empty())
+                    && !command.iter().any(|arg| arg.contains('\0')),
+                "decision_models.openai.api_key_command must start with an executable name"
+            ),
+            _ => anyhow::bail!(
+                "Set exactly one of api_key_env or api_key_command for decision_models.openai"
+            ),
+        }
+        ensure!(
+            !provider.models.is_empty(),
+            "decision_models.openai.models must not be empty"
+        );
+        for model in &provider.models {
+            ensure!(
+                !model.is_empty()
+                    && model
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)),
+                "Invalid decision_models.openai model ID {model:?}. Use an unqualified ID such as gpt-6-luna."
+            );
+        }
+    }
     Ok(config)
 }
 

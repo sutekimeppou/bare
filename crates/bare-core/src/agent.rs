@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::config;
+use crate::decisions::Decisions;
 use crate::openai::{InterruptedStream, OpenAi, RejectedTranscript, Response, ResponseDelta};
 use crate::resources::Resources;
 use crate::session::{ContextEdit, ModelContext, Session};
@@ -96,6 +97,7 @@ pub struct Agent {
     chat: Chat,
     mcp: Arc<Mutex<Mcp>>,
     has_mcp: bool,
+    decisions: Option<Arc<Decisions>>,
     jobs: jobs::Jobs,
     mcp_prompt: String,
     events: UnboundedSender<Event>,
@@ -110,10 +112,18 @@ impl Agent {
         events: UnboundedSender<Event>,
     ) -> Result<(Self, OpenedChat)> {
         let (chat, view) = Chat::open(&root, &config, session)?;
+        let decisions = config
+            .decision_models
+            .openai
+            .take()
+            .map(Decisions::new)
+            .transpose()?
+            .map(Arc::new);
         let mcp = Mcp::new(
             root.clone(),
             view.info.cwd.clone(),
             std::mem::take(&mut config.mcp_servers),
+            decisions.as_ref().and_then(|d| d.key_env.as_deref()),
         )?;
         Ok((
             Self {
@@ -121,6 +131,7 @@ impl Agent {
                 root,
                 config,
                 chat,
+                decisions,
                 has_mcp: mcp.configured(),
                 mcp: Arc::new(Mutex::new(mcp)),
                 jobs: jobs::Jobs::default(),
@@ -722,6 +733,9 @@ impl Agent {
                 "{prompt}\n\nMCP is available inside Python: use mcp.servers() to list servers, mcp.tools(server, query=None) to find tools by name or description, mcp.describe(server, tool) for its schema, and mcp.call(server, tool, arguments={{}}) to call it. Call returns the MCP result as a dict."
             )
         };
+        if let Some(decisions) = &self.decisions {
+            prompt.push_str(&decisions.instructions());
+        }
         prompt.push_str("\n\n");
         prompt.push_str(self.chat.system_prompt.trim_end());
         self.chat.resources.append_instructions(&mut prompt);
