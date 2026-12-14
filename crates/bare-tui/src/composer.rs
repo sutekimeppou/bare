@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
-use ratatui::widgets::Widget;
+use ratatui::widgets::{Clear, Widget};
 use ratatui_textarea::{CursorMove, DataCursor, Input, Key, TextArea, WrapMode};
 
 use bare_proto::{Image, Prompt, marker};
@@ -264,7 +264,34 @@ impl Composer {
         }
     }
 
-    pub fn draw(&self, frame: &mut Frame, area: Rect, focused: bool) -> Option<Position> {
+    fn keep_cursor_context(&mut self, height: u16) -> bool {
+        if height < 3 {
+            return false;
+        }
+        let top = usize::from(self.input.scroll_offset().0);
+        let row = self.input.screen_cursor().row;
+        let delta = if row == top && top > 0 {
+            -1
+        } else if row == top + usize::from(height - 1)
+            && self.input.screen_to_data(row, 0) != self.input.screen_to_data(row + 1, 0)
+        {
+            1
+        } else {
+            return false;
+        };
+        // Scrolling clamps the caret to the viewport, including at full-width line ends.
+        let cursor = self.input.cursor();
+        self.input.scroll((delta, 0));
+        if self.input.cursor() != cursor {
+            self.input.move_cursor(CursorMove::Jump(
+                super::cell(cursor.0),
+                super::cell(cursor.1),
+            ));
+        }
+        true
+    }
+
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, focused: bool) -> Option<Position> {
         if area.is_empty() {
             return None;
         }
@@ -279,6 +306,10 @@ impl Composer {
         };
         if !text_area.is_empty() {
             frame.render_widget(&self.input, text_area);
+            if self.keep_cursor_context(text_area.height) {
+                frame.render_widget(Clear, text_area);
+                frame.render_widget(&self.input, text_area);
+            }
             self.color_markers(frame.buffer_mut(), text_area);
         }
 
