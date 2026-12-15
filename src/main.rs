@@ -107,7 +107,7 @@ async fn main() -> Result<()> {
             command.push_str(" --home ");
             command.push_str(&shlex::try_quote(&root.to_string_lossy())?);
         }
-        println!("Resume this session:\n{command}");
+        println!("{command}");
     }
     Ok(())
 }
