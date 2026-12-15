@@ -4,7 +4,10 @@ use std::time::SystemTime;
 use anyhow::{Context, Result};
 use crossterm::event::KeyCode;
 
-use super::{Builtin, Command, Completion, Composer, Entry, Status, Uuid, View, prompt_preview};
+use super::{
+    Builtin, Command, Completion, Composer, Cow, Entry, Status, Uuid, View, menu::Matches,
+    prompt_preview,
+};
 use bare_proto::mcp;
 
 #[derive(Clone)]
@@ -249,52 +252,56 @@ impl View {
         }
     }
 
-    pub(super) fn history_matches(&self, query: &str) -> Vec<Completion> {
+    pub(super) fn history_matches(&self, query: &str) -> Matches<'_> {
+        let prompts = if query.is_empty() {
+            Cow::Borrowed(self.prompt_entries.as_slice())
+        } else {
+            let query = query.to_lowercase();
+            let matches =
+                self.prompt_entries
+                    .iter()
+                    .filter(|position| match &self.history[position.entry] {
+                        Entry::User { text, .. } => text.to_lowercase().contains(&query),
+                        _ => false,
+                    });
+            Cow::Owned(matches.copied().collect())
+        };
+        if prompts.is_empty() {
+            let label = if query.is_empty() {
+                "No earlier prompts"
+            } else {
+                "No matches"
+            };
+            return Matches::Items(Cow::Owned(vec![Completion::row(label, "", Action::None)]));
+        }
+        Matches::History(prompts)
+    }
+
+    pub(super) fn history_row(&self, index: usize) -> Completion {
+        let Entry::User {
+            text,
+            timestamp_ms,
+            prompt_id,
+            ..
+        } = &self.history[index]
+        else {
+            unreachable!("prompt positions only reference user entries");
+        };
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX);
-        let query = query.to_lowercase();
-        let mut rows = vec![];
-        for (_, entry) in self.prompts() {
-            let Entry::User {
-                text,
-                timestamp_ms,
-                prompt_id,
-                ..
-            } = entry
-            else {
-                continue;
-            };
-            if !query.is_empty() && !text.to_lowercase().contains(&query) {
-                continue;
-            }
-            let mut row = Completion::row(text, "", Action::Rewind(*prompt_id));
-            row.detail = Some({
-                let seconds = now.saturating_sub(*timestamp_ms) / 1000;
-                match seconds {
-                    0..60 => "now".into(),
-                    60..3600 => format!("{}m", seconds / 60),
-                    3600..86400 => format!("{}h", seconds / 3600),
-                    _ => format!("{}d", seconds / 86400),
-                }
-            });
-            rows.push(row);
-        }
-        if rows.is_empty() {
-            rows.push(Completion::row(
-                if query.is_empty() {
-                    "No earlier prompts"
-                } else {
-                    "No matches"
-                },
-                "",
-                Action::None,
-            ));
-        }
-        rows
+        let mut row = Completion::row(text, "", Action::Rewind(*prompt_id));
+        let seconds = now.saturating_sub(*timestamp_ms) / 1000;
+        row.detail = Some(match seconds {
+            0..60 => "now".into(),
+            60..3600 => format!("{}m", seconds / 60),
+            3600..86400 => format!("{}h", seconds / 3600),
+            _ => format!("{}d", seconds / 86400),
+        });
+        row
     }
 
     pub(super) fn close_picker(&mut self) -> bool {

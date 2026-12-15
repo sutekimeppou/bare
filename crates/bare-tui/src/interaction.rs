@@ -313,13 +313,6 @@ impl View {
             .map(|()| id);
     }
 
-    pub(super) fn prompts(&self) -> impl ExactSizeIterator<Item = (usize, &Entry)> {
-        self.prompt_entries
-            .iter()
-            .rev()
-            .map(|position| (position.entry, &self.history[position.entry]))
-    }
-
     pub(super) fn recall(&mut self, up: bool) {
         if self.image_request.is_some() {
             return;
@@ -339,7 +332,13 @@ impl View {
             }
             (false, None) => return,
         };
-        let Some((_, Entry::User { text, images, .. })) = self.prompts().nth(index) else {
+        let Some(Entry::User { text, images, .. }) = self
+            .prompt_entries
+            .iter()
+            .rev()
+            .nth(index)
+            .map(|position| &self.history[position.entry])
+        else {
             return;
         };
         let prompt = Prompt {

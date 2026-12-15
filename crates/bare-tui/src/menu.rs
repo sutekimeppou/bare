@@ -1,7 +1,33 @@
 use super::{
-    BTreeMap, Builtin, ChatScan, Command, Completion, Composer, Context, Cow, HashSet, KeyCode,
-    KeyEvent, Model, Overlay, Prompt, ReasoningLevel, Result, Status, Uuid, View, picker,
+    BTreeMap, Builtin, ChatPosition, ChatScan, Command, Completion, Composer, Context, Cow,
+    HashSet, KeyCode, KeyEvent, Model, Overlay, Prompt, ReasoningLevel, Result, Status, Uuid, View,
+    picker,
 };
+
+pub(super) enum Matches<'a> {
+    Items(Cow<'a, [Completion]>),
+    History(Cow<'a, [ChatPosition]>),
+}
+
+impl Matches<'_> {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Items(items) => items.len(),
+            Self::History(prompts) => prompts.len(),
+        }
+    }
+
+    pub(super) fn row(&self, view: &View, index: usize) -> Cow<'_, Completion> {
+        match self {
+            Self::Items(items) => Cow::Borrowed(&items[index]),
+            Self::History(prompts) => {
+                let position = prompts[prompts.len() - 1 - index];
+                Cow::Owned(view.history_row(position.entry))
+            }
+        }
+    }
+}
+
 impl View {
     pub(super) fn finish_saved_chats(&mut self, result: Result<ChatScan>) {
         let (chats, skipped) = match result {
@@ -133,20 +159,24 @@ impl View {
         options
     }
 
-    pub(super) fn command_matches(&self) -> Cow<'_, [Completion]> {
+    pub(super) fn command_matches(&self) -> Matches<'_> {
         let Some(prefix) = self
             .command_prefix()
             .filter(|_| !self.command_menu_hidden && self.overlay.is_none())
         else {
-            return Cow::Borrowed(&[]);
+            return Matches::Items(Cow::Borrowed(&[]));
         };
 
         if let Some((name, argument)) = prefix.split_once(char::is_whitespace) {
             let argument = argument.trim_start();
             let mut options = match Builtin::from_input(name) {
-                Some(Builtin::History) => return Cow::Owned(self.history_matches(argument)),
-                Some(Builtin::Mcp) => return Cow::Owned(self.picker.mcp_matches(argument)),
-                Some(Builtin::Resume) => return Cow::Borrowed(&self.resume_results),
+                Some(Builtin::History) => return self.history_matches(argument),
+                Some(Builtin::Mcp) => {
+                    return Matches::Items(Cow::Owned(self.picker.mcp_matches(argument)));
+                }
+                Some(Builtin::Resume) => {
+                    return Matches::Items(Cow::Borrowed(&self.resume_results));
+                }
                 Some(Builtin::Model) => {
                     let mut models = vec![(self.info.model.as_str(), "Current model")];
                     models.extend(
@@ -171,11 +201,11 @@ impl View {
                         (effort, description)
                     })
                     .collect(),
-                _ => return Cow::Borrowed(&[]),
+                _ => return Matches::Items(Cow::Borrowed(&[])),
             };
             options.retain(|(value, _)| value.starts_with(argument));
             options.sort_by_key(|(value, _)| *value != argument);
-            return Cow::Owned(
+            return Matches::Items(Cow::Owned(
                 options
                     .into_iter()
                     .map(|(value, description)| Completion {
@@ -185,10 +215,10 @@ impl View {
                         action: picker::Action::Complete(format!("{name} {value}"), false),
                     })
                     .collect(),
-            );
+            ));
         }
 
-        Cow::Owned(
+        Matches::Items(Cow::Owned(
             self.command_items
                 .iter()
                 .filter_map(|item| {
@@ -201,7 +231,7 @@ impl View {
                     })
                 })
                 .collect(),
-        )
+        ))
     }
 
     pub(super) fn command_key(&mut self, key: KeyEvent) -> Result<bool> {
@@ -228,7 +258,7 @@ impl View {
             KeyCode::Up => self.command_index = (selected + count - 1) % count,
             KeyCode::Down => self.command_index = (selected + 1) % count,
             KeyCode::Tab | KeyCode::Enter => {
-                let action = matches[selected].action.clone();
+                let action = matches.row(self, selected).action.clone();
                 self.pick(action, key.code)?;
             }
             _ => return Ok(false),

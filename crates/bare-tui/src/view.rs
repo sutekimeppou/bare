@@ -463,25 +463,29 @@ impl View {
         }
     }
 
-    fn draw_command_menu(&self, frame: &mut Frame, area: Rect, items: &[Completion]) {
+    fn draw_command_menu(&self, frame: &mut Frame, area: Rect, items: &menu::Matches<'_>) {
         if area.is_empty() {
             return;
         }
         let visible = usize::from(area.height);
         let selected = self.command_index.min(items.len().saturating_sub(1));
         let start = (selected + 1).saturating_sub(visible);
-        let name_width = if self
-            .command_prefix()
-            .is_some_and(|prefix| prefix.contains(char::is_whitespace))
-        {
-            items.iter().map(|item| item.label.len()).max()
-        } else {
-            self.command_items.iter().map(CommandItem::name_width).max()
+        let name_width = match items {
+            menu::Matches::History(_) => None,
+            menu::Matches::Items(items)
+                if self
+                    .command_prefix()
+                    .is_some_and(|prefix| prefix.contains(char::is_whitespace)) =>
+            {
+                items.iter().map(|item| item.label.len()).max()
+            }
+            menu::Matches::Items(_) => self.command_items.iter().map(CommandItem::name_width).max(),
         }
         .unwrap_or(0)
         .min(usize::from(area.width) / 2);
 
-        for (index, item) in items.iter().skip(start).take(visible).enumerate() {
+        for index in 0..visible {
+            let item = items.row(self, start + index);
             let row = Rect::new(area.x, area.y + super::cell(index), area.width, 1);
             if index + start == selected {
                 frame.buffer_mut().set_style(
