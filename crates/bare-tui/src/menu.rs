@@ -243,20 +243,9 @@ impl View {
         }
         let mut prompt = self.composer.prompt();
         self.flash = None;
-        if prompt.text.trim().is_empty() {
+        let text = super::composer::trim_blank_lines(&prompt.text);
+        if text.is_empty() {
             return Ok(());
-        }
-
-        let mut text = prompt.text.as_str();
-        while let Some((line, rest)) = text.split_once('\n')
-            && line.trim().is_empty()
-        {
-            text = rest;
-        }
-        while let Some((rest, line)) = text.rsplit_once('\n')
-            && line.trim().is_empty()
-        {
-            text = rest;
         }
         if text.len() != prompt.text.len() {
             let trimmed = text.to_owned();

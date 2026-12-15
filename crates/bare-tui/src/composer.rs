@@ -12,6 +12,20 @@ use bare_proto::{Image, Prompt, marker};
 const MAX_ROWS: u16 = 6;
 const BACKGROUND: Color = Color::Rgb(33, 33, 35);
 
+pub(super) fn trim_blank_lines(mut text: &str) -> &str {
+    while let Some((line, rest)) = text.split_once('\n')
+        && line.trim().is_empty()
+    {
+        text = rest;
+    }
+    while let Some((rest, line)) = text.rsplit_once('\n')
+        && line.trim().is_empty()
+    {
+        text = rest;
+    }
+    if text.trim().is_empty() { "" } else { text }
+}
+
 pub struct Composer {
     input: TextArea<'static>,
     wrap_width: u16,
@@ -67,10 +81,10 @@ impl Composer {
             .selection_range()
             .map_or((row, column), |(start, _)| start);
         if column >= 2 && self.lines()[row].starts_with("> ") && text.contains('\n') {
-            let body = text
-                .strip_suffix('\n')
-                .filter(|s| !s.is_empty())
-                .unwrap_or(text);
+            let body = trim_blank_lines(text);
+            if body.is_empty() {
+                return;
+            }
             let mut quoted = body.replace('\n', "\n> ");
             quoted.push_str("\n\n");
             self.insert_str(quoted);
