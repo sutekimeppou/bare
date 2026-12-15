@@ -316,7 +316,7 @@ pub enum Entry {
 }
 
 pub struct Rewound {
-    pub history: Vec<Entry>,
+    pub prompt_id: Uuid,
     pub draft: Prompt,
     pub rebuilt_context: bool,
 }
@@ -423,7 +423,7 @@ pub enum Command<C> {
     SetEffort(String),
     Fork,
     SwitchChat(Option<Uuid>),
-    Rewind(usize),
+    Rewind(Uuid),
     Mcp(String, mcp::Action),
     McpAuth(String, AuthAction),
 }

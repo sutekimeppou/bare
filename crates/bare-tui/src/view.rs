@@ -61,7 +61,6 @@ impl View {
             expanded_tools: HashSet::new(),
             collapsed_work: HashSet::new(),
             timeline: Timeline::default(),
-            dirty_chat: true,
             dirty_draft: false,
             draft_start: ChatPosition::default(),
             work_blocks: Vec::new(),
@@ -393,15 +392,13 @@ impl View {
         drop(pending);
         self.draw_command_menu(frame, menu, &matches);
 
-        let rebuild = self.dirty_chat || chat.width != self.chat.width;
         let mut changed_from = None;
-        if rebuild {
+        if chat.width != self.chat.width {
             self.timeline = Timeline::default();
             self.work_blocks.clear();
             self.relayout_from = None;
             self.draft_start = ChatPosition::default();
             self.update_chat(chat.width.into());
-            self.dirty_chat = false;
             changed_from = Some(0);
         } else if self.relayout_from.is_some() || self.draft_start.entry != self.history.len() {
             changed_from = Some(self.update_chat(chat.width.into()));

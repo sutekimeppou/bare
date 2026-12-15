@@ -60,7 +60,7 @@ impl Chat {
         let settings = config::settings(&info, config);
         let system_prompt = config::read_system_prompt(&settings, root)?;
         let resources = Resources::load(root, &info.cwd);
-        let python_store = session.store(&history)?;
+        let python_store = session.store(history.len())?;
         let view = OpenedChat {
             persisted: session.persisted(),
             info,
@@ -354,9 +354,9 @@ impl Agent {
                     self.stop_jobs().await;
                     self.fork().map(|()| Outcome::Done)
                 }
-                Command::Rewind(index) => {
+                Command::Rewind(prompt_id) => {
                     self.stop_jobs().await;
-                    self.rewind(index).map(|()| Outcome::Done)
+                    self.rewind(prompt_id).map(|()| Outcome::Done)
                 }
             };
             self.finish_command(result);
@@ -521,13 +521,13 @@ impl Agent {
         Ok(view)
     }
 
-    fn rewind(&mut self, index: usize) -> Result<()> {
+    fn rewind(&mut self, prompt_id: Uuid) -> Result<()> {
         self.prepare_write()?;
-        let rewound =
+        let (rewound, store) =
             self.chat
                 .session
-                .rewind(index, &mut self.chat.context, &mut self.chat.usage)?;
-        self.chat.python_store = self.chat.session.store(&rewound.history)?;
+                .rewind(prompt_id, &mut self.chat.context, &mut self.chat.usage)?;
+        self.chat.python_store = store;
         self.emit(Event::Rewound(rewound));
         self.emit(Event::Usage(self.chat.usage.clone()));
         Ok(())

@@ -231,7 +231,7 @@ pub struct View {
     saved_chats_load: bool,
     pending_efforts: VecDeque<String>,
     history: Vec<Entry>,
-    prompt_entries: Vec<usize>,
+    prompt_entries: Vec<ChatPosition>,
     draft: String,
     draft_phase: Option<MessagePhase>,
     composer: Composer,
@@ -258,7 +258,6 @@ pub struct View {
     expanded_tools: HashSet<ToolToggle>,
     collapsed_work: HashSet<usize>,
     timeline: Timeline,
-    dirty_chat: bool,
     dirty_draft: bool,
     draft_start: ChatPosition,
     work_blocks: Vec<ChatPosition>,
@@ -279,11 +278,16 @@ fn copy_to_clipboard(text: &str) -> String {
     }
 }
 
-fn prompt_entries(history: &[Entry]) -> Vec<usize> {
+fn prompt_entries(history: &[Entry]) -> Vec<ChatPosition> {
     history
         .iter()
         .enumerate()
-        .filter_map(|(index, entry)| matches!(entry, Entry::User { .. }).then_some(index))
+        .filter_map(|(index, entry)| {
+            matches!(entry, Entry::User { .. }).then_some(ChatPosition {
+                entry: index,
+                ..ChatPosition::default()
+            })
+        })
         .collect()
 }
 

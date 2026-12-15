@@ -317,7 +317,7 @@ impl View {
         self.prompt_entries
             .iter()
             .rev()
-            .map(|&index| (index, &self.history[index]))
+            .map(|position| (position.entry, &self.history[position.entry]))
     }
 
     pub(super) fn recall(&mut self, up: bool) {

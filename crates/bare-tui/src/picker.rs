@@ -4,13 +4,13 @@ use std::time::SystemTime;
 use anyhow::{Context, Result};
 use crossterm::event::KeyCode;
 
-use super::{Builtin, Command, Completion, Composer, Entry, Status, View, prompt_preview};
+use super::{Builtin, Command, Completion, Composer, Entry, Status, Uuid, View, prompt_preview};
 use bare_proto::mcp;
 
 #[derive(Clone)]
 pub(super) enum Action {
     Complete(String, bool),
-    Rewind(usize),
+    Rewind(Uuid),
     Open(String),
     Manage(String, mcp::Action),
     Auth(String, mcp::AuthAction),
@@ -258,9 +258,12 @@ impl View {
             .unwrap_or(u64::MAX);
         let query = query.to_lowercase();
         let mut rows = vec![];
-        for (index, entry) in self.prompts() {
+        for (_, entry) in self.prompts() {
             let Entry::User {
-                text, timestamp_ms, ..
+                text,
+                timestamp_ms,
+                prompt_id,
+                ..
             } = entry
             else {
                 continue;
@@ -268,7 +271,7 @@ impl View {
             if !query.is_empty() && !text.to_lowercase().contains(&query) {
                 continue;
             }
-            let mut row = Completion::row(text, "", Action::Rewind(index));
+            let mut row = Completion::row(text, "", Action::Rewind(*prompt_id));
             row.detail = Some({
                 let seconds = now.saturating_sub(*timestamp_ms) / 1000;
                 match seconds {
@@ -346,13 +349,13 @@ impl View {
                 self.composer = Composer::default();
                 self.composer.insert_str(text);
             }
-            Action::Rewind(index) if key == KeyCode::Enter => {
+            Action::Rewind(prompt_id) if key == KeyCode::Enter => {
                 if self.status.is_working() {
                     self.flash =
                         Some("Wait for the current turn to finish before rewinding".into());
                 } else {
                     self.commands
-                        .send(Command::Rewind(index))
+                        .send(Command::Rewind(prompt_id))
                         .context("The agent stopped")?;
                     self.close_picker();
                     self.prompt_draw_pending = true;

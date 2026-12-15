@@ -23,11 +23,40 @@ enum Record {
     Metric(Metric),
 }
 
+// One slot per surviving entry, excluding metrics. Rewind can seek directly to
+// messages without keeping a second copy of the chat or decoding tool output.
+#[derive(Clone, Copy)]
+enum JournalEntry {
+    Prompt { id: Uuid, offset: u64 },
+    Reply(u64),
+    Snapshot(Uuid),
+    Other,
+}
+
+impl JournalEntry {
+    fn at(entry: &Entry, offset: u64) -> Self {
+        match entry {
+            Entry::User { prompt_id, .. } => Self::Prompt {
+                id: *prompt_id,
+                offset,
+            },
+            Entry::Assistant {
+                commentary: false, ..
+            } => Self::Reply(offset),
+            Entry::Activity {
+                snapshot: Some(id), ..
+            } => Self::Snapshot(*id),
+            _ => Self::Other,
+        }
+    }
+}
+
 pub struct Session {
     pub info: SessionInfo,
     dir: PathBuf,
     // Rewinds append records too, so the byte offset identifies this tab's immutable prefix.
     journal_bytes: u64,
+    index: Vec<JournalEntry>,
     writer: Option<File>,
 }
 
@@ -48,6 +77,7 @@ impl Session {
             dir,
             writer: None,
             journal_bytes: 0,
+            index: Vec::new(),
         })
     }
 
@@ -60,6 +90,7 @@ impl Session {
             dir,
             writer: None,
             journal_bytes: 0,
+            index: Vec::new(),
         };
         session.journal_bytes = session.journal_len()?;
         if let Some(model) = model {
@@ -95,6 +126,7 @@ impl Session {
             dir,
             writer: Some(writer),
             journal_bytes: 0,
+            index: Vec::new(),
         })
     }
 
@@ -290,7 +322,8 @@ impl Session {
         }
     }
 
-    pub(crate) fn replay(&self) -> Result<(Vec<Entry>, SessionUsage)> {
+    pub(crate) fn replay(&mut self) -> Result<(Vec<Entry>, SessionUsage)> {
+        self.index.clear();
         let mut entries = Vec::new();
         let mut totals = SessionUsage::default();
         if self.journal_bytes == 0 {
@@ -314,10 +347,14 @@ impl Session {
             match record {
                 Record::Entry(Entry::Rewind { keep }) => {
                     ensure!(keep <= entries.len(), "Invalid rewind");
+                    self.index.truncate(keep);
                     entries.truncate(keep);
                     totals.clear_last();
                 }
-                Record::Entry(entry) => entries.push(entry),
+                Record::Entry(entry) => {
+                    self.index.push(JournalEntry::at(&entry, offset));
+                    entries.push(entry);
+                }
                 Record::Metric(Metric::ModelCall {
                     model,
                     usage: Some(usage),
@@ -339,14 +376,17 @@ impl Session {
         }
     }
 
-    pub(crate) fn store(&self, entries: &[Entry]) -> Result<Option<String>> {
-        let id = entries.iter().rev().find_map(|e| match e {
-            Entry::Activity { snapshot, .. } => *snapshot,
-            _ => None,
-        });
+    pub(crate) fn store(&self, keep: usize) -> Result<Option<String>> {
+        let id = self.index[..keep]
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                JournalEntry::Snapshot(id) => Some(id),
+                _ => None,
+            });
         id.map(|id| {
             self.snapshots()?
-                .remove(&id)
+                .remove(id)
                 .context("Missing Python snapshot")
         })
         .transpose()
@@ -361,11 +401,24 @@ impl Session {
     }
 
     pub(crate) fn images(&self, images: &[SavedImage]) -> Result<Vec<Image>> {
-        Ok(self.restore_prompt("", images)?.images)
+        images
+            .iter()
+            .map(|image| {
+                Ok(Image {
+                    number: image.number,
+                    bytes: read_file(&image.path(&self.dir))?,
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn record(&mut self, entry: &Entry) -> Result<()> {
+        let offset = self.journal_bytes;
         self.journal_bytes = self.append_line("journal.jsonl", entry)?;
+        match entry {
+            Entry::Rewind { keep } => self.index.truncate(*keep),
+            _ => self.index.push(JournalEntry::at(entry, offset)),
+        }
         Ok(())
     }
 
@@ -415,100 +468,85 @@ impl Session {
 
     pub(crate) fn rewind(
         &mut self,
-        index: usize,
+        prompt_id: Uuid,
         context: &mut ModelContext,
         usage: &mut SessionUsage,
-    ) -> Result<Rewound> {
-        let mut history = self.replay()?.0;
-        let Some(Entry::User {
-            text,
-            images,
-            prompt_id,
-            ..
-        }) = history.get(index)
-        else {
-            anyhow::bail!("This prompt is no longer in the chat");
-        };
-        let draft = self.restore_prompt(text, images)?;
-
-        let saved_prefix = {
-            let id = prompt_id.to_string();
-            context
-                .items()
-                .iter()
-                .position(|item| item["role"] == "user" && item[PROMPT_ID] == id)
-                .map(|cut| &context.items()[..cut])
-                .filter(|prefix| validate(prefix).is_ok())
-        };
-        let (items, rebuilt_context) = match saved_prefix {
-            Some(items) => (items.to_vec(), false),
-            None => (self.rebuild_context(&history[..index])?, true),
-        };
-
-        self.finish_rewind(index, items, context)?;
-        usage.clear_last();
-        history.truncate(index);
-        Ok(Rewound {
-            history,
-            draft,
-            rebuilt_context,
-        })
-    }
-
-    fn restore_prompt(&self, text: &str, images: &[SavedImage]) -> Result<Prompt> {
-        let images = images
+    ) -> Result<(Rewound, Option<String>)> {
+        let (keep, offset) = self
+            .index
             .iter()
-            .map(|image| {
-                Ok(Image {
-                    number: image.number,
-                    bytes: read_file(&image.path(&self.dir))?,
-                })
+            .enumerate()
+            .rev()
+            .find_map(|(i, entry)| match entry {
+                JournalEntry::Prompt { id, offset } if *id == prompt_id => Some((i, *offset)),
+                _ => None,
             })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Prompt {
-            text: text.to_owned(),
-            images,
-        })
+            .context("This prompt is no longer in the chat")?;
+        let mut journal = BufReader::new(File::open(self.dir.join("journal.jsonl"))?);
+        let Entry::User { text, images, .. } = read_entry(&mut journal, offset)? else {
+            anyhow::bail!("Invalid prompt in session journal");
+        };
+        let draft = Prompt {
+            text,
+            images: self.images(&images)?,
+        };
+        let store = self.store(keep)?;
+
+        let id = prompt_id.to_string();
+        let cut = context
+            .items
+            .iter()
+            .position(|item| item["role"] == "user" && item[PROMPT_ID] == id)
+            .filter(|&cut| validate(&context.items[..cut]).is_ok());
+        let stage = |items: &[Value]| stage_json(&context.path(), &Transcript { items });
+        if let Some(cut) = cut {
+            let transcript = stage(&context.items[..cut])?;
+            context.persist_editable(transcript)?;
+            context.items.truncate(cut);
+        } else {
+            let items = self.rebuild_context(&mut journal, keep)?;
+            context.persist_editable(stage(&items)?)?;
+            context.items = items;
+        }
+        context.fallback = None;
+        self.record(&Entry::Rewind { keep })?;
+        usage.clear_last();
+        Ok((
+            Rewound {
+                prompt_id,
+                draft,
+                rebuilt_context: cut.is_none(),
+            },
+            store,
+        ))
     }
 
-    fn rebuild_context(&self, history: &[Entry]) -> Result<Vec<Value>> {
+    fn rebuild_context(&self, journal: &mut BufReader<File>, keep: usize) -> Result<Vec<Value>> {
         let mut items = Vec::new();
-        for entry in history {
-            match entry {
+        for entry in &self.index[..keep] {
+            let (JournalEntry::Prompt { offset, .. } | JournalEntry::Reply(offset)) = entry else {
+                continue;
+            };
+            match read_entry(journal, *offset)? {
                 Entry::User {
                     text,
                     images,
                     prompt_id,
                     ..
-                } => items.push(message(
-                    &self.restore_prompt(text, images)?,
-                    text,
-                    *prompt_id,
-                )?),
-                Entry::Assistant {
-                    text,
-                    commentary: false,
-                    ..
-                } => items.push(json!({"role": "assistant", "content": text})),
-                _ => {}
+                } => {
+                    let prompt = Prompt {
+                        text,
+                        images: self.images(&images)?,
+                    };
+                    items.push(message(&prompt, &prompt.text, prompt_id)?);
+                }
+                Entry::Assistant { text, .. } => {
+                    items.push(json!({"role": "assistant", "content": text}));
+                }
+                _ => anyhow::bail!("Invalid message in session journal"),
             }
         }
         Ok(items)
-    }
-
-    fn finish_rewind(
-        &mut self,
-        keep: usize,
-        items: Vec<Value>,
-        context: &mut ModelContext,
-    ) -> Result<()> {
-        let transcript = stage_json(&context.path(), &Transcript { items: &items })?;
-        context.persist_editable(transcript)?;
-        context.items = items;
-
-        context.fallback = None;
-
-        self.record(&Entry::Rewind { keep })
     }
 
     pub(crate) fn fork(&self, root: &Path, context: &ModelContext) -> Result<(Self, ModelContext)> {
@@ -522,6 +560,7 @@ impl Session {
         fs::create_dir(&dir)?;
         let mut session = Self::lock(dir, info)?;
         if self.journal_bytes > 0 {
+            session.index.clone_from(&self.index);
             let source = File::open(self.dir.join("journal.jsonl"))?;
             let mut dest = File::create(session.dir.join("journal.jsonl"))?;
             session.journal_bytes = std::io::copy(&mut source.take(self.journal_bytes), &mut dest)?;
@@ -555,6 +594,13 @@ impl Session {
         write_json(&session.dir.join("session.json"), &session.info)?;
         Ok((session, context))
     }
+}
+
+fn read_entry(journal: &mut BufReader<File>, offset: u64) -> Result<Entry> {
+    journal.seek(SeekFrom::Start(offset))?;
+    let mut line = String::new();
+    journal.read_line(&mut line)?;
+    serde_json::from_str(&line).context("Invalid journal record")
 }
 
 #[derive(Deserialize)]

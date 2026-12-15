@@ -1,8 +1,8 @@
 use super::{
     Builtin, CancellationToken, ChatPosition, Color, Command, Composer, Context, Entry,
     HIGHLIGHT_BACKGROUND, Instant, MessagePhase, Outcome, Paste, Prompt, Result, Row, Status,
-    Style, ToolToggle, View, agent, clean, io, is_work_start, markdown, prompt_entries,
-    prompt_preview, render_reply, work_block_end, work_ms,
+    Style, ToolToggle, View, agent, clean, io, is_work_start, markdown, prompt_preview,
+    render_reply, work_block_end, work_ms,
 };
 impl View {
     pub(super) fn clear_composer(&mut self) {
@@ -59,7 +59,10 @@ impl View {
             self.work_started = Some(Instant::now());
             self.work_seconds = 0;
             self.persisted = true;
-            self.prompt_entries.push(self.history.len());
+            self.prompt_entries.push(ChatPosition {
+                entry: self.history.len(),
+                ..ChatPosition::default()
+            });
         }
         self.history.push(entry);
     }
@@ -93,8 +96,27 @@ impl View {
     }
 
     fn rewind(&mut self, rewound: agent::Rewound) {
-        self.history = rewound.history;
-        self.prompt_entries = prompt_entries(&self.history);
+        let prompt = self
+            .prompt_entries
+            .iter()
+            .rposition(|position| match self.history[position.entry] {
+                Entry::User { prompt_id, .. } => prompt_id == rewound.prompt_id,
+                _ => false,
+            })
+            .expect("rewound prompt belongs to the current chat");
+        let cut = self.prompt_entries[prompt];
+        self.history.truncate(cut.entry);
+        self.prompt_entries.truncate(prompt);
+        // Only rendered prompts have a row and copy-buffer offset. Recheck the
+        // preceding work block in case removing this prompt makes it live again.
+        if cut.entry < self.draft_start.entry {
+            self.work_blocks.truncate(
+                self.work_blocks
+                    .partition_point(|block| block.entry < cut.entry),
+            );
+            self.draft_start = cut;
+            self.queue_relayout(cut);
+        }
         self.image_request = None;
         self.composer = Composer::from_prompt(rewound.draft);
         self.recalled = None;
@@ -104,11 +126,16 @@ impl View {
         self.drag = None;
         self.selecting = false;
         self.pressed_tool = None;
-        self.expanded_tools.clear();
+        // Rewind resets expansions. Rows before the first changed block are still valid.
+        let first_expanded = self.expanded_tools.drain().map(ToolToggle::entry).min();
+        if let Some(index) = first_expanded
+            && let Some(block) = self.work_block_containing(index)
+        {
+            self.queue_relayout(block);
+        }
         self.collapsed_work.clear();
         self.draft.clear();
         self.draft_phase = None;
-        self.dirty_chat = true;
         self.flash = rewound
             .rebuilt_context
             .then(|| "Rebuilt context from earlier chat messages; tool results omitted".into());
@@ -339,10 +366,7 @@ impl View {
     }
 
     pub(super) fn toggle_tool(&mut self, toggle: ToolToggle) {
-        let (ToolToggle::Work(index)
-        | ToolToggle::Group(index)
-        | ToolToggle::Input(index)
-        | ToolToggle::Output(index)) = toggle;
+        let index = toggle.entry();
         let block = self.work_block_containing(index);
         let start = block.map_or(index, |block| block.entry);
         let live = self.work_is_unsettled(work_block_end(&self.history, start));
@@ -480,6 +504,9 @@ impl View {
                 .partition_point(|block| block.entry < start.entry),
         );
 
+        let mut prompt = self
+            .prompt_entries
+            .partition_point(|position| position.entry < start.entry);
         let mut index = start.entry;
         while index < self.history.len() {
             if is_work_start(&self.history, index) {
@@ -506,6 +533,8 @@ impl View {
 
             match &self.history[index] {
                 Entry::User { text, .. } => {
+                    self.prompt_entries[prompt] = ChatPosition::at_end(index, &self.timeline);
+                    prompt += 1;
                     if self
                         .timeline
                         .rows
