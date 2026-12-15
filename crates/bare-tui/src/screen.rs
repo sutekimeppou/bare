@@ -102,13 +102,16 @@ impl Screen {
             return Ok(());
         }
         let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-        self.redraw_rows(footer, |buffer, _| render(buffer, footer))
+        self.redraw_rows(footer, |buffer, _| {
+            render(buffer, footer);
+            None
+        })
     }
 
     pub fn redraw_rows(
         &mut self,
         area: Rect,
-        render: impl FnOnce(&mut Buffer, &mut Links),
+        render: impl FnOnce(&mut Buffer, &mut Links) -> Option<Position>,
     ) -> io::Result<()> {
         debug_assert_eq!(area.x, self.displayed.area.x);
         debug_assert_eq!(area.width, self.displayed.area.width);
@@ -120,16 +123,16 @@ impl Screen {
         };
         let mut next = Buffer::empty(area);
         let mut links = vec![None; next.content.len()];
-        render(&mut next, &mut links);
+        // Only prompt repaints move the caret. Other regions preserve it.
+        let cursor = render(&mut next, &mut links).or(self.cursor);
         mark_link_changes(&mut next, &self.displayed_links[start..end], &links);
 
         let mut changes = previous.diff_iter(&next).peekable();
-        if changes.peek().is_none() {
+        if changes.peek().is_none() && cursor == self.cursor {
             return Ok(());
         }
 
         queue!(self.backend(), BeginSynchronizedUpdate)?;
-        let cursor = self.cursor;
         let drawn = (|| {
             draw_cells(self.backend(), area, &links, changes)?;
             if let Some(cursor) = cursor {
@@ -139,6 +142,7 @@ impl Screen {
         })();
         let finished = execute!(self.backend(), EndSynchronizedUpdate);
         drawn.and(finished)?;
+        self.cursor = cursor;
         reset_diff_options(&mut next);
         self.displayed.content[start..end].swap_with_slice(&mut next.content);
         self.displayed_links[start..end].swap_with_slice(&mut links);

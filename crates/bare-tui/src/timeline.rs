@@ -243,6 +243,20 @@ impl Row {
     }
 }
 
+// Both the editor and the timeline select words in logical text, not in
+// wrapped screen rows. Start at the current line, even in a long transcript.
+pub(super) fn word_at(text: &str, byte: usize) -> Range<usize> {
+    let line = text[..text.floor_char_boundary(byte)]
+        .rfind('\n')
+        .map_or(0, |i| i + 1);
+    let (offset, word) = text[line..]
+        .split_word_bound_indices()
+        .find(|(i, word)| line + i + word.len() > byte)
+        .expect("word selection starts on a text cell");
+    let start = line + offset;
+    start..start + word.len()
+}
+
 fn selection_overlap(
     selection: Option<&Range<usize>>,
     text: &Range<usize>,
@@ -349,6 +363,7 @@ impl Timeline {
         &self,
         anchor: (usize, usize),
         pointer: (usize, usize),
+        words: bool,
     ) -> Option<Range<usize>> {
         let (top, left) = anchor.min(pointer);
         let (bottom, right) = anchor.max(pointer);
@@ -365,10 +380,14 @@ impl Timeline {
                 row.text_in_columns(start..end, &self.copied)
             });
         let first = rows.next()?;
-        let Some(last) = rows.next_back() else {
-            return Some(first);
-        };
-        Some(first.start.min(last.start)..first.end.max(last.end))
+        let last = rows.next_back().unwrap_or_else(|| first.clone());
+        let start = first.start.min(last.start);
+        let end = first.end.max(last.end);
+        if words {
+            Some(word_at(&self.copied, start).start..word_at(&self.copied, end - 1).end)
+        } else {
+            Some(start..end)
+        }
     }
 
     pub fn tool_toggle(&self, row: usize, col: usize) -> Option<ToolToggle> {

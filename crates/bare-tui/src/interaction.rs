@@ -1,7 +1,8 @@
 use super::{
-    Command, Composer, Context, DOUBLE_ESCAPE, Drag, Entry, Event, ImageSource, Instant, KeyCode,
-    KeyEvent, KeyEventKind, KeyModifiers, Link, MouseButton, MouseEvent, MouseEventKind, Path,
-    Prompt, Range, Result, SmoothScroll, View, attachments, bail, clean, copy_to_clipboard,
+    Command, Composer, Context, DOUBLE_CLICK, DOUBLE_ESCAPE, Drag, Entry, Event, ImageSource,
+    Instant, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Link, MouseButton, MouseEvent,
+    MouseEventKind, Path, Prompt, Range, Result, SmoothScroll, View, attachments, bail, clean,
+    copy_to_clipboard,
 };
 impl View {
     pub(super) fn on_input(
@@ -10,6 +11,15 @@ impl View {
         row_at_pointer: Option<usize>,
         smooth_scroll: &mut SmoothScroll,
     ) -> Result<bool> {
+        if matches!(&event, Event::Key(key) if key.kind != KeyEventKind::Release)
+            || matches!(
+                event,
+                Event::FocusLost | Event::Paste(_) | Event::Resize(..)
+            )
+        {
+            self.last_click = None;
+            self.composer.resume_keyboard();
+        }
         let before = self.command_prefix().map(str::to_owned);
         let keep_running = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key)?,
@@ -89,6 +99,9 @@ impl View {
                 return Ok(true);
             }
             self.last_escape = Some(Instant::now());
+            if self.composer.cancel_selection() {
+                return Ok(true);
+            }
         }
 
         if self.image_request.is_none() && self.command_key(key)? {
@@ -102,6 +115,10 @@ impl View {
             (KeyCode::Esc, _) => self.stop(),
             (KeyCode::Char('c'), KeyModifiers::CONTROL) if key.kind == KeyEventKind::Repeat => {}
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                if let Some(text) = self.composer.copy_selection(false) {
+                    self.flash = Some(copy_to_clipboard(&text));
+                    return Ok(true);
+                }
                 if self.composer.is_empty() {
                     return Ok(false);
                 }
@@ -109,6 +126,13 @@ impl View {
                 self.selecting = false;
                 self.flash = None;
                 self.clear_composer();
+            }
+            (KeyCode::Char('x'), KeyModifiers::CONTROL) if self.image_request.is_none() => {
+                if let Some(text) = self.composer.copy_selection(true) {
+                    self.recalled = None;
+                    self.unsent = None;
+                    self.flash = Some(copy_to_clipboard(&text));
+                }
             }
             (KeyCode::Char('v'), KeyModifiers::CONTROL) => self.paste_clipboard(),
             (KeyCode::Enter, KeyModifiers::NONE) => self.submit()?,
@@ -124,6 +148,8 @@ impl View {
                 self.move_scroll(isize::try_from(self.page).unwrap_or(isize::MAX));
             }
             (KeyCode::End, KeyModifiers::CONTROL) => self.top = None,
+            (KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down, KeyModifiers::SHIFT) => {
+            }
             (direction @ (KeyCode::Up | KeyCode::Down), KeyModifiers::NONE) => {
                 let up = direction == KeyCode::Up;
                 if !self.composer.vertical(up) && key.kind == KeyEventKind::Press {
@@ -176,8 +202,10 @@ impl View {
     pub(super) fn extend_selection(&mut self, row: usize, column: usize) {
         if let Some(drag) = &mut self.drag {
             drag.moved |= drag.position != (row, column);
-            if drag.moved {
-                drag.selection = self.timeline.selection(drag.position, (row, column));
+            if drag.moved || drag.words {
+                drag.selection = self
+                    .timeline
+                    .selection(drag.position, (row, column), drag.words);
             }
         }
     }
@@ -188,7 +216,8 @@ impl View {
         row_at_pointer: Option<usize>,
         smooth_scroll: &mut SmoothScroll,
     ) {
-        let in_chat = self.chat.contains((mouse.column, mouse.row).into());
+        let pointer = (mouse.column, mouse.row).into();
+        let in_chat = self.chat.contains(pointer);
         let column = usize::from(mouse.column.saturating_sub(self.chat.x));
         let mut row = row_at_pointer
             .unwrap_or_else(|| self.scroll + usize::from(mouse.row.saturating_sub(self.chat.y)));
@@ -200,6 +229,13 @@ impl View {
                 self.selecting = false;
                 self.flash = None;
                 self.pressed_tool = None;
+                let words = self.last_click.take().is_some_and(|(time, point)| {
+                    point == pointer && time.elapsed() <= DOUBLE_CLICK
+                });
+                if !words {
+                    self.last_click = Some((Instant::now(), pointer));
+                }
+                self.composer.press(pointer, words);
                 if in_chat
                     && self.timeline.link(row, column).is_none()
                     && let Some(toggle) = self.timeline.tool_toggle(row, column)
@@ -211,14 +247,23 @@ impl View {
                         position: (row, column),
                         selection: None,
                         moved: false,
+                        words,
                         edge: None,
                     });
                     self.selecting = true;
+                    if words {
+                        self.extend_selection(row, column);
+                        if self.selection().is_some() {
+                            self.pressed_tool = None;
+                        }
+                    }
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                self.last_click = None;
                 self.pressed_tool = None;
                 if !self.selecting {
+                    self.composer.drag_to(pointer);
                     return;
                 }
                 if let Some(drag) = &mut self.drag {
@@ -235,6 +280,9 @@ impl View {
                 self.extend_selection(row, column);
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(text) = self.composer.release(pointer) {
+                    self.flash = Some(copy_to_clipboard(&text));
+                }
                 let selecting = std::mem::take(&mut self.selecting);
                 if let Some((pressed_row, pressed_column, toggle)) = self.pressed_tool.take()
                     && in_chat
@@ -249,7 +297,11 @@ impl View {
                     if in_chat {
                         self.extend_selection(row, column);
                     }
-                    if self.drag.as_ref().is_some_and(|drag| drag.moved) {
+                    if self
+                        .drag
+                        .as_ref()
+                        .is_some_and(|drag| drag.moved || drag.selection.is_some())
+                    {
                         self.copy_selection();
                     } else if in_chat
                         && let Some(Link::File(path)) = self.timeline.link(row, column)

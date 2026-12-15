@@ -71,6 +71,7 @@ use work::{is_work_start, render_reply, work_block_end, work_ms};
 
 const HIGHLIGHT_BACKGROUND: Color = Color::Rgb(38, 37, 39);
 const DOUBLE_ESCAPE: Duration = Duration::from_millis(500);
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 enum Exit {
     Quit,
@@ -172,6 +173,7 @@ struct Drag {
     position: (usize, usize),
     selection: Option<Range<usize>>,
     moved: bool,
+    words: bool,
     edge: Option<(isize, usize)>,
 }
 
@@ -249,6 +251,7 @@ pub struct View {
     usage: SessionUsage,
     overlay: Option<Overlay>,
     last_escape: Option<Instant>,
+    last_click: Option<(Instant, Position)>,
     command_items: Vec<CommandItem>,
     command_index: usize,
     command_menu_hidden: bool,

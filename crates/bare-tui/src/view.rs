@@ -52,6 +52,7 @@ impl View {
             tasks: Vec::new(),
             overlay: None,
             last_escape: None,
+            last_click: None,
             command_items: menu_items(skills),
             command_index: 0,
             command_menu_hidden: false,
@@ -89,6 +90,7 @@ impl View {
                 (Event::Mouse(event), smooth_scroll.row_at_pixel(pixel_y))
             }
             InputEvent::Wheel(wheel) => {
+                self.last_click = None;
                 if !self.selecting && self.overlay.is_none() && !self.switching_chat {
                     let was_animating = smooth_scroll.is_animating();
                     if let Some((row, at_bottom)) = smooth_scroll.wheel(wheel, self.max_scroll) {
@@ -112,34 +114,19 @@ impl View {
         )) && !self.selecting
             && self.overlay.is_none()
             && !self.switching_chat;
-        let selection_enabled = self.overlay.is_none() && !self.switching_chat;
-        let dragging = selection_enabled
-            && self.selecting
+        let left_button = matches!(&event, Event::Mouse(mouse) if matches!(mouse.kind,
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+            | MouseEventKind::Drag(MouseButton::Left)));
+        let changes_selection = left_button && self.overlay.is_none() && !self.switching_chat;
+        let dragging = changes_selection
             && matches!(
                 &event, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Drag(MouseButton::Left)
             );
-        let changes_selection = dragging
-            || (selection_enabled
-                && matches!(
-                    &event, Event::Mouse(mouse) if matches!(mouse.kind,
-                        MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left))
-                ));
-        let previous_selection = if changes_selection {
-            self.selection().cloned()
-        } else {
-            None
-        };
+        let previous =
+            changes_selection.then(|| (self.selection().cloned(), self.composer.selection_state()));
         match &event {
             Event::Resize(_, _) => smooth_scroll.resize(),
-            Event::Mouse(mouse)
-                if smooth_scroll.is_animating()
-                    && matches!(
-                        mouse.kind,
-                        MouseEventKind::Down(MouseButton::Left)
-                            | MouseEventKind::Up(MouseButton::Left)
-                            | MouseEventKind::Drag(MouseButton::Left)
-                    ) =>
-            {
+            Event::Mouse(_) if smooth_scroll.is_animating() && left_button => {
                 // Stop eased scrolling without moving the content under the pointer.
                 let top = smooth_scroll.hold_position().unwrap_or(self.scroll);
                 self.set_scroll_target(top);
@@ -165,10 +152,14 @@ impl View {
         if !self.on_input(event, row_at_pointer, smooth_scroll)? {
             return Ok(false);
         }
-        if changes_selection {
+        if let Some((previous_selection, previous_prompt)) = previous {
             self.selection_frame(terminal, previous_selection.as_ref())?;
+            if previous_prompt != self.composer.selection_state() {
+                self.prompt_selection_frame(terminal)?;
+            }
         }
         if wheel {
+            self.last_click = None;
             let was_animating = smooth_scroll.is_animating();
             smooth_scroll.animate_to(self.scroll_target());
             if !was_animating && smooth_scroll.is_animating() {
@@ -219,6 +210,7 @@ impl View {
                 reported = Some(self.status.clone());
             }
             let selection_step = self.selection_scroll_step();
+            let prompt_scroll = self.composer.drag_scroll_step();
             let prompt_pending = self.prompt_draw_pending;
             tokio::select! {
                 _ = hangup.recv() => return Ok(Exit::Disconnected),
@@ -259,12 +251,16 @@ impl View {
                     }
                     dirty = true;
                 }
-                _ = selection_scroll.tick(), if selection_step.is_some() => {
-                    let (top, row, column) = selection_step.expect("guarded selection step");
-                    self.set_scroll_target(top);
-                    self.extend_selection(row, column);
-                    terminal.draw(|frame, links, output| self.draw(frame, links, smooth_scroll, output))?;
-                    dirty = false;
+                _ = selection_scroll.tick(), if selection_step.is_some() || prompt_scroll.is_some() => {
+                    if let Some((top, row, column)) = selection_step {
+                        self.set_scroll_target(top);
+                        self.extend_selection(row, column);
+                        terminal.draw(|frame, links, output| self.draw(frame, links, smooth_scroll, output))?;
+                        dirty = false;
+                    } else if let Some(direction) = prompt_scroll {
+                        self.composer.scroll_drag(direction);
+                        self.prompt_selection_frame(terminal)?;
+                    }
                 }
                 _ = scroll_animation.tick(), if smooth_scroll.is_animating() => {
                     self.scroll_frame(terminal, smooth_scroll)?;
@@ -339,7 +335,16 @@ impl View {
         );
         terminal.redraw_rows(area, |buffer, links| {
             self.draw_chat(buffer, links, area, first + start);
+            None
         })
+    }
+
+    fn prompt_selection_frame(&mut self, terminal: &mut Screen) -> io::Result<()> {
+        let area = self.composer.area();
+        if area.is_empty() {
+            return Ok(());
+        }
+        terminal.redraw_rows(area, |buffer, _| self.composer.draw(buffer, area, true))
     }
 
     pub(super) fn draw(
@@ -436,7 +441,9 @@ impl View {
         }
 
         self.draw_chat(frame.buffer_mut(), links, chat, self.scroll);
-        let cursor = self.composer.draw(frame, input, self.overlay.is_none());
+        let cursor = self
+            .composer
+            .draw(frame.buffer_mut(), input, self.overlay.is_none());
         draw_footer(frame.buffer_mut(), footer, self);
         if let Some(overlay) = self.overlay {
             self.draw_overlay(frame, links, chat, overlay);
@@ -596,8 +603,8 @@ impl View {
                 vec![
                     Line::from("Enter send    Shift+Enter / Ctrl+J newline"),
                     Line::from("Esc stop    F10 quit"),
-                    Line::from("Ctrl+C clear draft or quit if empty"),
-                    Line::from("Drag to copy chat text"),
+                    Line::from("Ctrl+C copy selection, clear draft or quit if empty"),
+                    Line::from("Drag or double-click to select and copy on release"),
                     Line::from("Use terminal shortcuts to open web links and paste text"),
                     Line::from("Ctrl+V pastes from the host; drop an image file to attach"),
                     Line::from("Page Up / Down scroll    Ctrl+End latest    Up / Down recall"),
