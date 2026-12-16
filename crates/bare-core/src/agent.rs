@@ -728,7 +728,8 @@ impl Agent {
         let prompt = format!(
             "The current working directory is {}. The user can see your replies and activity summaries. \
              Python is available for local work. Each Python call starts a fresh process.\n\n\
-             To edit context, modify the JSON file at `transcript` (a Python pathlib.Path) in a foreground call. This private copy is applied only on success if the transcript has not changed.\n\n\
+             To edit context, modify the JSON file at `transcript` (a Python pathlib.Path) in a foreground call. This private copy is applied only on success if the transcript has not changed. \
+             Keep each `function_call` paired with its `function_call_output` by `call_id`.\n\n\
              To add an image, call image(path), or add an input_image part with a data URL to a user message's \
              content array in the transcript.",
             self.chat.session.info.cwd.display(),

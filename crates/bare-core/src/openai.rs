@@ -200,7 +200,7 @@ impl OpenAi {
                 "tools": [{
                     "type": "function",
                     "name": "python",
-                    "description": "Run Python in a fresh process. Scripts support top-level `await` and can use `asyncio` to run tasks concurrently within a single tool call. `bash(command)` returns shell output in `.stdout`. Python helpers such as `bash` and `mcp.call` are synchronous; use `asyncio.to_thread` to run blocking helpers concurrently. Attach images with `image(path)`. `store(key, value)` and `load(key)` keep JSON values across Python calls in this session. Import standard-library modules directly. To install a third-party package, run `bare python add <package>`.",
+                    "description": format!("Run Python in a fresh process. Scripts support top-level `await` and can use `asyncio` to run tasks concurrently within a single tool call. `bash(command)` returns shell output in `.stdout`. Python helpers such as `bash` and `mcp.call` are synchronous; use `asyncio.to_thread` to run blocking helpers concurrently. Attach images with `image(path)`. `store(key, value)` and `load(key)` keep JSON values across calls in this session. Limits in UTF-16 code units: {} per serialized value, {} total including keys. Delete with `store(key, None)`. Use files for large data. Import standard-library modules directly. To install a third-party package, run `bare python add <package>`.", bare_runtime::STORE_VALUE_LIMIT, bare_runtime::STORE_TOTAL_LIMIT),
                     "strict": false,
                     "parameters": {
                         "type": "object",

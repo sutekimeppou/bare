@@ -30,8 +30,8 @@ const WORKER: &str = include_str!("worker.py");
 const OUTPUT_LIMIT: usize = 24 * 1024;
 const IMAGE_STAGING_LIMIT: usize = 72 * 1024 * 1024;
 const ENCODED_IMAGE_LIMIT: usize = 16 * 1024 * 1024;
-const STORE_VALUE_LIMIT: usize = 256 * 1024;
-const STORE_TOTAL_LIMIT: usize = 1024 * 1024;
+pub const STORE_VALUE_LIMIT: usize = 256 * 1024;
+pub const STORE_TOTAL_LIMIT: usize = 1024 * 1024;
 // The ASCII snapshot may use six bytes per UTF-16 code unit, plus JSON object
 // syntax. Each value starts with an ASCII character, leaving room for its entry's syntax.
 const STORE_SNAPSHOT_LIMIT: usize = STORE_TOTAL_LIMIT * 6 + 2;
