@@ -4,6 +4,12 @@ use ratatui::widgets::Widget as _;
 // Show progress if a local send, stop, or rewind takes perceptible time.
 const PROMPT_DRAW_GRACE: Duration = Duration::from_millis(150);
 
+fn skipping_interval(period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval
+}
+
 impl View {
     #[must_use]
     pub fn new(
@@ -187,14 +193,11 @@ impl View {
         mut input: Input,
     ) -> Result<Exit> {
         let mut hangup = signal(SignalKind::hangup())?;
-        let mut terminal_check = tokio::time::interval(Duration::from_millis(250));
-        terminal_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut redraw = tokio::time::interval(Duration::from_millis(33));
-        redraw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut selection_scroll = tokio::time::interval(Duration::from_millis(50));
-        selection_scroll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut scroll_animation = tokio::time::interval(FRAME_INTERVAL);
-        scroll_animation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut terminal_check = skipping_interval(Duration::from_millis(250));
+        let mut redraw = skipping_interval(Duration::from_millis(33));
+        let mut wheel_redraw = skipping_interval(FRAME_INTERVAL);
+        let mut selection_scroll = skipping_interval(Duration::from_millis(50));
+        let mut scroll_animation = skipping_interval(FRAME_INTERVAL);
         let mut dirty = true;
         let mut reported = None;
 
@@ -212,6 +215,16 @@ impl View {
             let selection_step = self.selection_scroll_step();
             let prompt_scroll = self.composer.drag_scroll_step();
             let prompt_pending = self.prompt_draw_pending;
+            // Whole-row wheel input should not wait for the slower streaming redraw.
+            // Kitty moves its own pixel region, which can settle between rows.
+            let redraw_timer = if !prompt_pending
+                && !smooth_scroll.has_region()
+                && self.scroll != self.scroll_target()
+            {
+                &mut wheel_redraw
+            } else {
+                &mut redraw
+            };
             tokio::select! {
                 _ = hangup.recv() => return Ok(Exit::Disconnected),
                 _ = terminal_check.tick() => {
@@ -265,7 +278,7 @@ impl View {
                 _ = scroll_animation.tick(), if smooth_scroll.is_animating() => {
                     self.scroll_frame(terminal, smooth_scroll)?;
                 }
-                _ = redraw.tick(), if dirty => {
+                _ = redraw_timer.tick(), if dirty => {
                     if self.prompt_draw_pending {
                         // A slow operation can report progress without moving the input or cursor.
                         terminal.redraw_footer(|buffer, area| draw_footer(buffer, area, self))?;

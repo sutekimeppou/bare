@@ -208,6 +208,10 @@ impl SmoothScroll {
         animation.target = target;
     }
 
+    pub fn has_region(&self) -> bool {
+        self.region.is_some()
+    }
+
     pub fn is_animating(&self) -> bool {
         self.animation.is_some()
     }
