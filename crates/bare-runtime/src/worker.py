@@ -22,13 +22,12 @@ image_count = 0
 staged_image_bytes = 0
 image_lock = Lock()
 bridge_socket = sys.argv[2]
-has_decisions = sys.argv[9:] == ["classify"]
+has_decisions = sys.argv[8:] == ["classify"]
 IMAGE_SOURCE_LIMIT = int(sys.argv[3])
 IMAGE_STAGING_LIMIT = int(sys.argv[4])
 STORE_VALUE_LIMIT = int(sys.argv[5])
 STORE_TOTAL_LIMIT = int(sys.argv[6])
-yield_marker = b"\x00" + sys.argv[7].encode("ascii")
-transcript = Path(sys.argv[8])
+transcript = Path(sys.argv[7])
 STORE_HINT = (
     "Use store() for small state such as IDs, cursors, or summaries. "
     "Use image(path) for images. Keep large data in variables within a call "
@@ -356,12 +355,6 @@ def _rpc(kind, payload):
     return reply["result"]
 
 
-def yield_control():
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os.write(1, yield_marker)
-
-
 source = sys.stdin.buffer.read()
 sys.argv = ["<bare>"]
 sys.path.insert(0, str(Path.cwd()))
@@ -372,7 +365,6 @@ pending = eval(
     {
         "__name__": "__main__",
         "bash": bash,
-        "yield_control": yield_control,
         "transcript": transcript,
         "image": image,
         "mcp": Mcp(),

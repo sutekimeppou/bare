@@ -15,7 +15,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 use tokio::{
     sync::Mutex,
@@ -29,12 +28,10 @@ const MAX_COMPLETED: usize = 16;
 #[derive(Deserialize)]
 struct Python {
     code: String,
-    yield_time_ms: Option<u64>,
 }
 #[derive(Deserialize)]
 struct Wait {
     id: u64,
-    yield_time_ms: Option<u64>,
     #[serde(default)]
     terminate: bool,
 }
@@ -330,14 +327,10 @@ impl Agent {
             ));
         }
         let args = call["arguments"].as_str().unwrap_or_default();
-        let (id, ms, mut terminate) = match call["name"].as_str() {
+        let (id, mut terminate) = match call["name"].as_str() {
             Some("python") => {
                 let args: Python = serde_json::from_str(args)?;
-                (
-                    self.launch(args.code)?,
-                    args.yield_time_ms.unwrap_or(30_000),
-                    false,
-                )
+                (self.launch(args.code)?, false)
             }
             Some("wait") => {
                 let args: Wait = serde_json::from_str(args)?;
@@ -350,11 +343,7 @@ impl Agent {
                     let (_, result) = self.jobs.completed.remove(index).expect("located result");
                     return Ok(Observation::Recorded(result));
                 }
-                (
-                    args.id,
-                    args.yield_time_ms.unwrap_or(10_000),
-                    args.terminate,
-                )
+                (args.id, args.terminate)
             }
             _ => anyhow::bail!("Use python or wait"),
         };
@@ -365,16 +354,10 @@ impl Agent {
             .get(&id)
             .with_context(|| format!("Unknown or already collected execution #{id}"))?;
         let foreground = !job.background.load(Ordering::Acquire);
-        let capture = job.capture.clone();
         if terminate {
             job.cancel.cancel();
         }
-        let timeout = tokio::time::sleep(Duration::from_millis(ms));
-        tokio::pin!(timeout);
         loop {
-            if ms == 0 && !terminate && foreground {
-                break;
-            }
             tokio::select! {
                 biased;
                 done = self.jobs.next() => {
@@ -389,14 +372,12 @@ impl Agent {
                     terminate = true;
                 }
                 () = steering.ready(), if !terminate => break,
-                () = capture.yielded.notified(), if !terminate => break,
-                () = &mut timeout, if !terminate => break,
             }
         }
         let job = &self.jobs.running[&id];
         if foreground {
             let cancel = job.cancel.clone();
-            let output = capture.clone();
+            let output = job.capture.clone();
             self.emit(Event::Background(BackgroundTask {
                 preview: Box::new(move || output.preview()),
                 id,
@@ -409,7 +390,7 @@ impl Agent {
             Some(job.code.clone()),
             ToolResult::message(
                 format!("Execution running with ID {id}"),
-                capture.take(false),
+                job.capture.take(false),
             ),
         ))
     }

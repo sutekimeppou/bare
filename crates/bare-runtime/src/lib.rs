@@ -101,7 +101,6 @@ fn worker_command(
     interpreter: PathBuf,
     artifacts: &Path,
     socket: Option<&Path>,
-    marker: &str,
     transcript: &Path,
 ) -> Command {
     let mut command = Command::new(interpreter);
@@ -113,7 +112,6 @@ fn worker_command(
         .arg(IMAGE_STAGING_LIMIT.to_string())
         .arg(STORE_VALUE_LIMIT.to_string())
         .arg(STORE_TOTAL_LIMIT.to_string())
-        .arg(marker)
         .arg(transcript)
         .env_remove("OPENAI_API_KEY")
         .env_remove("OPENAI_ACCESS_TOKEN")
@@ -160,8 +158,7 @@ pub async fn run(
         tokio::fs::write(artifacts.path().join("store-input.json"), snapshot).await?;
     }
 
-    let marker = uuid::Uuid::new_v4().to_string();
-    let mut command = worker_command(interpreter, artifacts.path(), socket, &marker, &transcript);
+    let mut command = worker_command(interpreter, artifacts.path(), socket, &transcript);
     if let Some(name) = decision_key_env {
         command.env_remove(name);
     }
@@ -183,11 +180,11 @@ pub async fn run(
     let mut stdin = child.stdin.take().context("Python has no stdin pipe")?;
     let stdout = tokio::spawn(capture.clone().collect(
         child.stdout.take().context("Python has no stdout pipe")?,
-        Some(format!("\0{marker}")),
+        true,
     ));
     let stderr = tokio::spawn(capture.clone().collect(
         child.stderr.take().context("Python has no stderr pipe")?,
-        None,
+        false,
     ));
     let input = tokio::spawn(async move { stdin.write_all(code.as_bytes()).await });
 

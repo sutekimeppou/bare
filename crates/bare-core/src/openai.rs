@@ -200,13 +200,12 @@ impl OpenAi {
                 "tools": [{
                     "type": "function",
                     "name": "python",
-                    "description": "Run Python in a fresh process. Scripts support top-level `await` and can use `asyncio` to run tasks concurrently within a single tool call. `bash(command)` returns shell output in `.stdout`. Python helpers such as `bash` and `mcp.call` are synchronous; use `asyncio.to_thread` to run blocking helpers concurrently. Attach images with `image(path)`. `store(key, value)` and `load(key)` keep JSON values across Python calls in this session. Import standard-library modules directly. To install a third-party package, run `bare python add <package>`. The optional yield_time_ms defaults to 30000; use 0 to background immediately. Call yield_control() to return output so far and keep running. User steering can also yield execution. Use wait with the returned ID to collect more output. Up to 8 executions can run concurrently; the last 16 uncollected results are available until switching chats, forking, rewinding or quitting. Store changes merge by key on successful completion; concurrent writes to the same key use the last completion.",
+                    "description": "Run Python in a fresh process. Scripts support top-level `await` and can use `asyncio` to run tasks concurrently within a single tool call. `bash(command)` returns shell output in `.stdout`. Python helpers such as `bash` and `mcp.call` are synchronous; use `asyncio.to_thread` to run blocking helpers concurrently. Attach images with `image(path)`. `store(key, value)` and `load(key)` keep JSON values across Python calls in this session. Import standard-library modules directly. To install a third-party package, run `bare python add <package>`.",
                     "strict": false,
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "code": {"type": "string"},
-                            "yield_time_ms": {"type": "integer", "minimum": 0}
+                            "code": {"type": "string"}
                         },
                         "required": ["code"],
                         "additionalProperties": false
@@ -214,13 +213,12 @@ impl OpenAi {
                 }, {
                     "type": "function",
                     "name": "wait",
-                    "description": "Wait for a background Python execution. Returns only new output and closes the ID on completion. Default yield_time_ms is 10000; 0 polls. Set terminate to true to stop the execution and its subprocesses.",
+                    "description": "Collect remaining output from an execution backgrounded by user steering. Blocks until completion. Set terminate to true to stop it and its subprocesses.",
                     "strict": false,
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "id": {"type": "integer"},
-                            "yield_time_ms": {"type": "integer", "minimum": 0},
                             "terminate": {"type": "boolean"}
                         },
                         "required": ["id"],
