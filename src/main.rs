@@ -101,7 +101,9 @@ async fn main() -> Result<()> {
     let view = tui::View::new(app.chat, root.clone(), app.models, app.commands);
     let result = tui::run(view, app.events).await;
     app.worker.await.context("The agent stopped unexpectedly")?;
-    if let Some(id) = result? {
+    if let Some(id) = result?
+        && Some(id) != args.resume
+    {
         let mut command = format!("bare --resume {id}");
         if custom_home {
             command.push_str(" --home ");
