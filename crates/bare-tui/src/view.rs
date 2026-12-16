@@ -1,7 +1,7 @@
 use super::*;
 use ratatui::widgets::Widget as _;
 
-// Show progress if a local send, stop, or rewind takes perceptible time.
+// Show progress if a local send or stop takes perceptible time.
 const PROMPT_DRAW_GRACE: Duration = Duration::from_millis(150);
 
 fn skipping_interval(period: Duration) -> tokio::time::Interval {
@@ -48,6 +48,7 @@ impl View {
             draft_phase: None,
             composer: Composer::default(),
             prompt_draw_pending: false,
+            pending_rewind: None,
             recalled: None,
             image_request: None,
             unsent: None,
@@ -430,8 +431,7 @@ impl View {
         }
         self.chat = chat;
         self.max_scroll = self
-            .timeline
-            .rows
+            .visible_rows()
             .len()
             .saturating_add(trailing_gap)
             .saturating_sub(usize::from(chat.height));
@@ -464,13 +464,21 @@ impl View {
         Ok(cursor)
     }
 
+    // Preview the cut without discarding history until the journal write succeeds.
+    fn visible_rows(&self) -> &[Row] {
+        match &self.pending_rewind {
+            Some(pending) => &self.timeline.rows[..self.prompt_entries[pending.prompt].rows],
+            None => &self.timeline.rows,
+        }
+    }
+
     fn draw_chat(&self, buffer: &mut Buffer, links: &mut Links, area: Rect, first: usize) {
         if area.is_empty() {
             return;
         }
 
         let selection = self.selection();
-        for (y, row) in (area.top()..area.bottom()).zip(self.timeline.rows.iter().skip(first)) {
+        for (y, row) in (area.top()..area.bottom()).zip(self.visible_rows().iter().skip(first)) {
             let start = buffer.index_of(area.x, y);
             let row_links = &mut links[start..start + usize::from(area.width)];
             row.draw(
@@ -491,7 +499,7 @@ impl View {
         let selected = self.command_index.min(items.len().saturating_sub(1));
         let start = (selected + 1).saturating_sub(visible);
         let name_width = match items {
-            menu::Matches::History(_) => None,
+            menu::Matches::History { .. } => None,
             menu::Matches::Items(items)
                 if self
                     .command_prefix()

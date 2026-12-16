@@ -1,28 +1,30 @@
 use super::{
-    BTreeMap, Builtin, ChatPosition, ChatScan, Command, Completion, Composer, Context, Cow,
-    HashSet, KeyCode, KeyEvent, Model, Overlay, Prompt, ReasoningLevel, Result, Status, Uuid, View,
-    picker,
+    BTreeMap, Builtin, ChatScan, Command, Completion, Composer, Context, Cow, HashSet, KeyCode,
+    KeyEvent, Model, Overlay, Prompt, ReasoningLevel, Result, Status, Uuid, View, picker,
 };
 
 pub(super) enum Matches<'a> {
     Items(Cow<'a, [Completion]>),
-    History(Cow<'a, [ChatPosition]>),
+    History {
+        count: usize,
+        filtered: Option<&'a [usize]>,
+    },
 }
 
 impl Matches<'_> {
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Items(items) => items.len(),
-            Self::History(prompts) => prompts.len(),
+            Self::History { count, .. } => *count,
         }
     }
 
     pub(super) fn row(&self, view: &View, index: usize) -> Cow<'_, Completion> {
         match self {
             Self::Items(items) => Cow::Borrowed(&items[index]),
-            Self::History(prompts) => {
-                let position = prompts[prompts.len() - 1 - index];
-                Cow::Owned(view.history_row(position.entry))
+            Self::History { count, filtered } => {
+                let prompt = count - 1 - index;
+                Cow::Owned(view.history_row(filtered.map_or(prompt, |matches| matches[prompt])))
             }
         }
     }
@@ -267,6 +269,11 @@ impl View {
     }
 
     pub(super) fn submit(&mut self) -> Result<()> {
+        // Steering would send to the original chat if the rewind fails.
+        if self.pending_rewind.is_some() {
+            self.flash = Some("Wait for the rewind to finish before sending".into());
+            return Ok(());
+        }
         if self.image_request.is_some() {
             self.flash = Some("Loading attachments…".into());
             return Ok(());

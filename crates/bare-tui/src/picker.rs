@@ -5,15 +5,14 @@ use anyhow::{Context, Result};
 use crossterm::event::KeyCode;
 
 use super::{
-    Builtin, Command, Completion, Composer, Cow, Entry, Status, Uuid, View, menu::Matches,
-    prompt_preview,
+    Builtin, Command, Completion, Composer, Cow, Entry, View, menu::Matches, prompt_preview,
 };
 use bare_proto::mcp;
 
 #[derive(Clone)]
 pub(super) enum Action {
     Complete(String, bool),
-    Rewind(Uuid),
+    Rewind(usize),
     Open(String),
     Manage(String, mcp::Action),
     Auth(String, mcp::AuthAction),
@@ -46,6 +45,7 @@ pub(super) struct Picker {
     pub draft: Option<Composer>,
     pub monitors: BTreeMap<String, mcp::McpServerView>,
     pub servers: BTreeMap<String, Server>,
+    filtered_prompts: Vec<usize>,
     loaded: bool,
 }
 
@@ -237,6 +237,7 @@ impl View {
     }
 
     pub(super) fn refresh_picker(&mut self) {
+        self.refresh_history();
         if !self.in_picker(Builtin::History) {
             self.picker.draft = None;
         }
@@ -252,21 +253,28 @@ impl View {
         }
     }
 
-    pub(super) fn history_matches(&self, query: &str) -> Matches<'_> {
-        let prompts = if query.is_empty() {
-            Cow::Borrowed(self.prompt_entries.as_slice())
-        } else {
-            let query = query.to_lowercase();
-            let matches =
-                self.prompt_entries
-                    .iter()
-                    .filter(|position| match &self.history[position.entry] {
-                        Entry::User { text, .. } => text.to_lowercase().contains(&query),
-                        _ => false,
-                    });
-            Cow::Owned(matches.copied().collect())
+    pub(super) fn refresh_history(&mut self) {
+        self.picker.filtered_prompts.clear();
+        let Some(query) = self
+            .picker_argument(Builtin::History)
+            .filter(|q| !q.is_empty())
+        else {
+            return;
         };
-        if prompts.is_empty() {
+        let query = query.to_lowercase();
+        for (prompt, position) in self.prompt_entries.iter().enumerate() {
+            if let Entry::User { text, .. } = &self.history[position.entry]
+                && text.to_lowercase().contains(&query)
+            {
+                self.picker.filtered_prompts.push(prompt);
+            }
+        }
+    }
+
+    pub(super) fn history_matches(&self, query: &str) -> Matches<'_> {
+        let filtered = (!query.is_empty()).then_some(self.picker.filtered_prompts.as_slice());
+        let count = filtered.map_or(self.prompt_entries.len(), <[usize]>::len);
+        if count == 0 {
             let label = if query.is_empty() {
                 "No earlier prompts"
             } else {
@@ -274,16 +282,13 @@ impl View {
             };
             return Matches::Items(Cow::Owned(vec![Completion::row(label, "", Action::None)]));
         }
-        Matches::History(prompts)
+        Matches::History { count, filtered }
     }
 
-    pub(super) fn history_row(&self, index: usize) -> Completion {
+    pub(super) fn history_row(&self, prompt: usize) -> Completion {
         let Entry::User {
-            text,
-            timestamp_ms,
-            prompt_id,
-            ..
-        } = &self.history[index]
+            text, timestamp_ms, ..
+        } = &self.history[self.prompt_entries[prompt].entry]
         else {
             unreachable!("prompt positions only reference user entries");
         };
@@ -293,7 +298,7 @@ impl View {
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX);
-        let mut row = Completion::row(text, "", Action::Rewind(*prompt_id));
+        let mut row = Completion::row(text, "", Action::Rewind(prompt));
         let seconds = now.saturating_sub(*timestamp_ms) / 1000;
         row.detail = Some(match seconds {
             0..60 => "now".into(),
@@ -356,17 +361,13 @@ impl View {
                 self.composer = Composer::default();
                 self.composer.insert_str(text);
             }
-            Action::Rewind(prompt_id) if key == KeyCode::Enter => {
+            Action::Rewind(prompt) if key == KeyCode::Enter => {
                 if self.status.is_working() {
                     self.flash =
                         Some("Wait for the current turn to finish before rewinding".into());
                 } else {
-                    self.commands
-                        .send(Command::Rewind(prompt_id))
-                        .context("The agent stopped")?;
                     self.close_picker();
-                    self.prompt_draw_pending = true;
-                    self.status = Status::Working(Some("Rewinding"));
+                    self.begin_rewind(prompt)?;
                 }
             }
             Action::OpenAuthUrl if key == KeyCode::Enter => self.open_auth_url(),

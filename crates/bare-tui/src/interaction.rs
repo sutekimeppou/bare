@@ -43,7 +43,7 @@ impl View {
         };
         if self.command_prefix() != before.as_deref() {
             self.command_index = 0;
-            self.command_menu_hidden = false;
+            self.command_menu_hidden = self.pending_rewind.is_some();
             self.refresh_resume_results();
             self.refresh_picker();
         }
@@ -92,7 +92,7 @@ impl View {
 
         if key.code == KeyCode::Esc && key.modifiers.is_empty() {
             if last_escape.is_some_and(|pressed| pressed.elapsed() <= DOUBLE_ESCAPE) {
-                if self.image_request.is_none() {
+                if self.image_request.is_none() && self.pending_rewind.is_none() {
                     self.picker.draft = Some(std::mem::take(&mut self.composer));
                     self.composer.insert_str("/history ");
                 }
@@ -217,7 +217,7 @@ impl View {
         smooth_scroll: &mut SmoothScroll,
     ) {
         let pointer = (mouse.column, mouse.row).into();
-        let in_chat = self.chat.contains(pointer);
+        let in_chat = self.pending_rewind.is_none() && self.chat.contains(pointer);
         let column = usize::from(mouse.column.saturating_sub(self.chat.x));
         let mut row = row_at_pointer
             .unwrap_or_else(|| self.scroll + usize::from(mouse.row.saturating_sub(self.chat.y)));
@@ -366,7 +366,7 @@ impl View {
     }
 
     pub(super) fn recall(&mut self, up: bool) {
-        if self.image_request.is_some() {
+        if self.image_request.is_some() || self.pending_rewind.is_some() {
             return;
         }
         let index = match (up, self.recalled) {

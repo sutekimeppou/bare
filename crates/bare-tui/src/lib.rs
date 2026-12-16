@@ -216,6 +216,11 @@ impl ChatPosition {
     }
 }
 
+struct PendingRewind {
+    prompt: usize,
+    previous: Composer,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "Independent display and input flags are not exclusive states"
@@ -238,6 +243,7 @@ pub struct View {
     draft_phase: Option<MessagePhase>,
     composer: Composer,
     prompt_draw_pending: bool,
+    pending_rewind: Option<PendingRewind>,
     recalled: Option<usize>,
     image_request: Option<Uuid>,
     persisted: bool,

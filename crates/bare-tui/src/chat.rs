@@ -54,7 +54,8 @@ impl View {
             self.draft.clear();
             self.draft_phase = None;
         }
-        if matches!(entry, Entry::User { .. }) {
+        let prompt = matches!(entry, Entry::User { .. });
+        if prompt {
             self.prompt_draw_pending = false;
             self.work_started = Some(Instant::now());
             self.work_seconds = 0;
@@ -65,6 +66,9 @@ impl View {
             });
         }
         self.history.push(entry);
+        if prompt {
+            self.refresh_history();
+        }
     }
 
     fn start_message(&mut self, phase: Option<MessagePhase>) {
@@ -95,15 +99,38 @@ impl View {
         }
     }
 
+    pub(super) fn begin_rewind(&mut self, prompt: usize) -> Result<()> {
+        let Entry::User {
+            text,
+            images,
+            prompt_id,
+            ..
+        } = &self.history[self.prompt_entries[prompt].entry]
+        else {
+            unreachable!("prompt positions only reference user entries");
+        };
+        self.commands
+            .send(Command::Rewind(*prompt_id))
+            .context("The agent stopped")?;
+        let draft = Composer::rewind_preview(text, images);
+        self.pending_rewind = Some(super::PendingRewind {
+            prompt,
+            previous: std::mem::replace(&mut self.composer, draft),
+        });
+        self.recalled = None;
+        self.unsent = None;
+        self.command_menu_hidden = true;
+        self.top = None;
+        self.drag = None;
+        self.selecting = false;
+        self.pressed_tool = None;
+        self.status = Status::Working(Some("Rewinding"));
+        Ok(())
+    }
+
     fn rewind(&mut self, rewound: agent::Rewound) {
-        let prompt = self
-            .prompt_entries
-            .iter()
-            .rposition(|position| match self.history[position.entry] {
-                Entry::User { prompt_id, .. } => prompt_id == rewound.prompt_id,
-                _ => false,
-            })
-            .expect("rewound prompt belongs to the current chat");
+        let pending = self.pending_rewind.take().expect("requested rewind");
+        let prompt = pending.prompt;
         let cut = self.prompt_entries[prompt];
         self.history.truncate(cut.entry);
         self.prompt_entries.truncate(prompt);
@@ -117,15 +144,8 @@ impl View {
             self.draft_start = cut;
             self.queue_relayout(cut);
         }
-        self.image_request = None;
-        self.composer = Composer::from_prompt(rewound.draft);
-        self.recalled = None;
-        self.unsent = None;
-        self.command_menu_hidden = true;
-        self.top = None;
-        self.drag = None;
-        self.selecting = false;
-        self.pressed_tool = None;
+        // Keep edits made while the agent was restoring the session.
+        self.composer.resolve_images(rewound.draft.images);
         // Rewind resets expansions. Rows before the first changed block are still valid.
         let first_expanded = self.expanded_tools.drain().map(ToolToggle::entry).min();
         if let Some(index) = first_expanded
@@ -143,6 +163,17 @@ impl View {
 
     fn finish_turn(&mut self, outcome: Outcome, output: &mut impl io::Write) -> Result<()> {
         self.prompt_draw_pending = false;
+        // A failed rewind has no Rewound event. Keep any edits to the preview.
+        if let Some(pending) = self.pending_rewind.take()
+            && let Entry::User { text, .. } =
+                &self.history[self.prompt_entries[pending.prompt].entry]
+        {
+            if self.composer.unchanged_preview(text) {
+                self.composer = pending.previous;
+            } else {
+                self.composer.resolve_images(Vec::new());
+            }
+        }
         if self.work_started.take().is_some() {
             self.relayout_trailing_work();
         }
@@ -205,6 +236,7 @@ impl View {
                 }
                 Err(error) => self.flash = Some(error),
             }
+            self.refresh_history();
         }
     }
 

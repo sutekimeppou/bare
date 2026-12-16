@@ -6,7 +6,7 @@ use ratatui::style::{Color, Style};
 use ratatui::widgets::{Clear, Widget};
 use ratatui_textarea::{CursorMove, DataCursor, Input, Key, TextArea, WrapMode};
 
-use bare_proto::{Image, Prompt, marker};
+use bare_proto::{Image, Prompt, SavedImage, marker};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::timeline::word_at;
@@ -84,6 +84,41 @@ impl Composer {
     pub fn set_images(&mut self, images: Vec<Image>) {
         self.images = images;
         self.snap_cursor(true);
+    }
+
+    // Reserve markers for editing while submission is disabled and the agent
+    // loads the image bytes. Empty images never leave the preview.
+    pub fn rewind_preview(text: &str, images: &[SavedImage]) -> Self {
+        Self::from_prompt(Prompt {
+            text: text.to_owned(),
+            images: images
+                .iter()
+                .map(|image| Image {
+                    number: image.number,
+                    bytes: Vec::new(),
+                })
+                .collect(),
+        })
+    }
+
+    pub fn unchanged_preview(&self, text: &str) -> bool {
+        self.images.iter().all(|image| image.bytes.is_empty())
+            && self.lines().iter().map(String::as_str).eq(text.split('\n'))
+    }
+
+    // Only preview markers have empty bytes. A pasted image may have reused
+    // the number of a marker removed while the rewind was pending.
+    pub fn resolve_images(&mut self, mut loaded: Vec<Image>) {
+        self.images.retain_mut(|image| {
+            if !image.bytes.is_empty() {
+                return true;
+            }
+            let Some(index) = loaded.iter().position(|item| item.number == image.number) else {
+                return false;
+            };
+            *image = loaded.swap_remove(index);
+            true
+        });
     }
 
     pub fn insert_str(&mut self, text: impl AsRef<str>) {
