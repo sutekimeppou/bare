@@ -146,7 +146,7 @@ impl Agent {
             cancel: cancel.clone(),
             mcp: self.mcp.clone(),
             decisions: self.decisions.clone(),
-            bridge: (self.has_mcp || self.decisions.is_some())
+            bridge: (!self.mcp_prompt.is_empty() || self.decisions.is_some())
                 .then(Bridge::bind)
                 .transpose()?,
         };
