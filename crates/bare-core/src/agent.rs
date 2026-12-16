@@ -37,6 +37,7 @@ struct Chat {
     resources: Resources,
     settings: ModelSettings,
     system_prompt: String,
+    mcp_prompt: String,
     usage: SessionUsage,
     python_store: Option<String>,
 }
@@ -82,6 +83,7 @@ impl Chat {
                 resources,
                 settings,
                 system_prompt,
+                mcp_prompt: String::new(),
                 usage,
                 python_store,
             },
@@ -99,7 +101,6 @@ pub struct Agent {
     has_mcp: bool,
     decisions: Option<Arc<Decisions>>,
     jobs: jobs::Jobs,
-    mcp_prompt: String,
     events: UnboundedSender<Event>,
 }
 
@@ -135,7 +136,6 @@ impl Agent {
                 has_mcp: mcp.configured(),
                 mcp: Arc::new(Mutex::new(mcp)),
                 jobs: jobs::Jobs::default(),
-                mcp_prompt: String::new(),
                 events,
             },
             view,
@@ -330,6 +330,9 @@ impl Agent {
                     let mut mcp = self.mcp.lock().await;
                     mcp.manage(&name, action).await;
                     self.has_mcp = mcp.configured();
+                    if matches!(action, mcp::Action::Enable | mcp::Action::Disable) {
+                        self.chat.mcp_prompt.clear();
+                    }
                     mcp.load_views(&self.events);
                     continue;
                 }
@@ -574,11 +577,15 @@ impl Agent {
     }
 
     async fn prepare_mcp(&mut self, cancel: &CancellationToken) {
+        // Snapshot discovery once per chat so catalog refreshes don't change the cached prefix.
+        if !self.has_mcp || !self.chat.mcp_prompt.is_empty() {
+            return;
+        }
         if let Some((prompt, failed)) = cancel
             .run_until_cancelled(async { self.mcp.lock().await.instructions().await })
             .await
         {
-            self.mcp_prompt = prompt;
+            self.chat.mcp_prompt = prompt;
             if !failed.is_empty() {
                 self.metric(&json!({"type": "mcp_skill_discovery_failed", "servers": failed}));
             }
@@ -726,7 +733,7 @@ impl Agent {
              content array in the transcript.",
             self.chat.session.info.cwd.display(),
         );
-        let mut prompt = if self.mcp_prompt.is_empty() {
+        let mut prompt = if self.chat.mcp_prompt.is_empty() {
             prompt
         } else {
             format!(
@@ -739,7 +746,7 @@ impl Agent {
         prompt.push_str("\n\n");
         prompt.push_str(self.chat.system_prompt.trim_end());
         self.chat.resources.append_instructions(&mut prompt);
-        prompt.push_str(&self.mcp_prompt);
+        prompt.push_str(&self.chat.mcp_prompt);
         prompt
     }
 
