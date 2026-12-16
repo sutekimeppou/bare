@@ -177,15 +177,17 @@ impl OpenAi {
         items: &[Value],
     ) -> Result<reqwest::Response> {
         let token = self.auth.access_token().await?;
-        let input = items
-            .iter()
+        // GPT-6.2+ bills top-level instructions as uncached input. Keep this
+        // prefix on the wire, outside the editable conversation.
+        let instructions = json!({"role": "developer", "content": prompt});
+        let input = std::iter::once(&instructions)
+            .chain(items)
             .filter(|item| item["type"] != "reasoning" || item["encrypted_content"].is_string())
             .map(InputItem)
             .collect();
         let id = session.id;
         let mut request = json!({
             "model": session.model,
-            "instructions": prompt,
             "store": false,
             "stream": true,
             "parallel_tool_calls": false,
