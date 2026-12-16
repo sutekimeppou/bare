@@ -2,7 +2,7 @@ use super::*;
 impl View {
     pub(super) fn draw_work_block(&mut self, width: usize, start: usize, end: usize, seconds: u64) {
         if !self.has_commentary(start, end) {
-            self.draw_tool_stretch(width, start..end, Some(seconds));
+            self.draw_tool_stretch(width, start..end, seconds, true);
             return;
         }
         let toggle = ToolToggle::Work(start);
@@ -43,8 +43,24 @@ impl View {
                     while index < end && is_grouped_activity(&self.history[index]) {
                         index += 1;
                     }
-                    let expanded =
-                        self.draw_tool_stretch(branch_content_width(width), from..index, None);
+                    let group_seconds =
+                        if index == self.history.len() && self.work_started.is_some() {
+                            seconds.saturating_sub(work_ms(&self.history[start..from]) / 1000)
+                        } else {
+                            // The next message records the thinking time after the last tool.
+                            let until = index
+                                + usize::from(matches!(
+                                    self.history.get(index),
+                                    Some(Entry::Assistant { .. })
+                                ));
+                            work_ms(&self.history[from..until]) / 1000
+                        };
+                    let expanded = self.draw_tool_stretch(
+                        branch_content_width(width),
+                        from..index,
+                        group_seconds,
+                        false,
+                    );
                     work_branch(&mut self.timeline.rows[segment..], width, toggle);
                     endpoint = (!expanded).then_some(segment);
                 }
@@ -69,13 +85,13 @@ impl View {
         &mut self,
         width: usize,
         range: Range<usize>,
-        top_level_seconds: Option<u64>,
+        seconds: u64,
+        top_level: bool,
     ) -> bool {
         let document = &mut self.timeline;
         let expanded_tools = &self.expanded_tools;
         let start = range.start;
         let entries = &self.history[range];
-        let top_level = top_level_seconds.is_some();
         let group = ToolToggle::Group(start);
         let details = entries.iter().enumerate().filter(|(_, entry)| {
             !matches!(
@@ -93,13 +109,7 @@ impl View {
         } else {
             width
         };
-        summary_label(
-            document,
-            entries,
-            top_level_seconds.unwrap_or_else(|| work_ms(entries) / 1000),
-            summary_width,
-            group,
-        );
+        summary_label(document, entries, seconds, summary_width, group);
         if top_level {
             let rail = if expanded { Rail::Start } else { Rail::Padding };
             apply_rail(&mut document.rows[first..], width, rail, Some(group));
