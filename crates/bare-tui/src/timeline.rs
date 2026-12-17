@@ -270,6 +270,7 @@ fn selection_overlap(
 #[derive(Default)]
 pub struct Timeline {
     pub rows: Vec<Row>,
+    pub prompt_rows: Vec<Range<usize>>,
     pub copied: String,
 }
 

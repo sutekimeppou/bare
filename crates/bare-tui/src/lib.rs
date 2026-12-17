@@ -275,7 +275,9 @@ pub struct View {
     relayout_from: Option<ChatPosition>,
     chat: Rect,
     top: Option<usize>,
+    // Kitty's grid can start one row below the first partially visible row.
     scroll: usize,
+    visible_top: usize,
     max_scroll: usize,
     page: usize,
 }

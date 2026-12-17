@@ -539,6 +539,7 @@ impl View {
         let mut prompt = self
             .prompt_entries
             .partition_point(|position| position.entry < start.entry);
+        self.timeline.prompt_rows.truncate(prompt);
         let mut index = start.entry;
         while index < self.history.len() {
             if is_work_start(&self.history, index) {
@@ -575,12 +576,17 @@ impl View {
                     {
                         self.timeline.rows.push(Row::default());
                     }
+                    // The rewind position includes the gap; the sticky row starts after it.
+                    let first = self.timeline.rows.len();
                     self.timeline.plain(
                         &clean(text),
                         width,
                         Style::default().fg(Color::White),
                         Some(HIGHLIGHT_BACKGROUND),
                     );
+                    self.timeline
+                        .prompt_rows
+                        .push(first..self.timeline.rows.len());
                 }
                 Entry::Assistant { text, .. } => {
                     markdown::render(&mut self.timeline, &clean(text), width);

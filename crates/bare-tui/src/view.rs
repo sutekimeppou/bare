@@ -1,3 +1,4 @@
+use super::smooth_scroll::Header;
 use super::*;
 use ratatui::widgets::Widget as _;
 
@@ -78,6 +79,7 @@ impl View {
             chat: Rect::default(),
             top: None,
             scroll: 0,
+            visible_top: 0,
             max_scroll: 0,
             page: 1,
         }
@@ -305,15 +307,20 @@ impl View {
         let Some(step) = smooth_scroll.next_step() else {
             return Ok(());
         };
-        let row = step.row;
+        if step.header != self.header_at(step.top) {
+            return terminal
+                .draw(|frame, links, output| self.draw(frame, links, smooth_scroll, output));
+        }
+        let inset = usize::from(step.header.fixed());
         terminal.scroll(
-            self.chat,
-            self.scroll,
-            row,
-            |output| smooth_scroll.apply_step(output, step),
+            step.area,
+            self.scroll + inset,
+            step.row + inset,
+            |output| step.apply(output),
             |buffer, links, area, first| self.draw_chat(buffer, links, area, first),
         )?;
-        self.scroll = row;
+        self.scroll = step.row;
+        self.visible_top = step.top;
         Ok(())
     }
 
@@ -436,15 +443,16 @@ impl View {
             .saturating_add(trailing_gap)
             .saturating_sub(usize::from(chat.height));
         self.page = usize::from(chat.height.saturating_sub(1).max(1));
-        let (row, retained) = smooth_scroll.prepare(
+        let (row, visible_top, retained) = smooth_scroll.prepare(
             output,
-            chat,
+            (self.max_scroll > 0 && self.overlay.is_none() && !self.switching_chat).then_some(chat),
             self.scroll_target(),
             self.max_scroll,
-            self.max_scroll > 0 && self.overlay.is_none() && !self.switching_chat,
+            |top| self.header_at(top),
             changed_from,
         )?;
         self.scroll = row;
+        self.visible_top = visible_top;
         if let Some(retained) = retained {
             retained.refresh(output, |output, area, first| {
                 paint_retained_row(output, area, |buffer, links| {
@@ -472,22 +480,63 @@ impl View {
         }
     }
 
+    fn prompt_at(&self, top: usize) -> Option<&Range<usize>> {
+        if self.chat.height < 3 {
+            return None;
+        }
+        let prompts = &self.timeline.prompt_rows;
+        let index = prompts.partition_point(|prompt| prompt.start <= top);
+        prompts.get(index.checked_sub(1)?)
+    }
+
+    pub(super) fn sticky_prompt(&self, top: usize) -> Option<&Range<usize>> {
+        self.prompt_at(top).filter(|prompt| prompt.start < top)
+    }
+
+    fn header_at(&self, top: usize) -> Header {
+        match self.prompt_at(top + 1) {
+            None => Header::None,
+            Some(prompt) if prompt.start > top => Header::Leaving(prompt.start),
+            Some(prompt) if prompt.start == top => Header::Original(top),
+            Some(prompt) => Header::Pinned(prompt.start),
+        }
+    }
+
     fn draw_chat(&self, buffer: &mut Buffer, links: &mut Links, area: Rect, first: usize) {
         if area.is_empty() {
             return;
         }
 
-        let selection = self.selection();
+        // Substitute one row, never insert one: the rest of the transcript
+        // keeps its scroll coordinates even at the exact handoff.
         for (y, row) in (area.top()..area.bottom()).zip(self.visible_rows().iter().skip(first)) {
+            let header = if y == self.chat.top() {
+                self.sticky_prompt(first)
+            } else {
+                None
+            };
+            let row = header.map_or(row, |prompt| &self.timeline.rows[prompt.start]);
             let start = buffer.index_of(area.x, y);
             let row_links = &mut links[start..start + usize::from(area.width)];
+            let clipped =
+                header.is_some_and(|prompt| prompt.len() > 1 && prompt.start < self.visible_top);
+            let width = area.width - u16::from(clipped);
             row.draw(
                 buffer,
-                Rect::new(area.x, y, area.width, 1),
+                Rect::new(area.x, y, width, 1),
                 row_links,
                 &self.timeline.copied,
-                selection,
+                self.selection().filter(|_| header.is_none()),
             );
+            if clipped {
+                let end = row.spans.iter().map(|span| span.width).sum();
+                let style = Style::default().fg(Color::White).bg(HIGHLIGHT_BACKGROUND);
+                buffer.set_style(Rect::new(area.right() - 1, y, 1, 1), style);
+                buffer.set_string(area.x + cell(end).min(width), y, "…", style);
+            }
+            if header.is_some() {
+                row_links.fill(None);
+            }
         }
     }
 

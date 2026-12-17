@@ -188,7 +188,7 @@ impl View {
         let (direction, column) = self.drag.as_ref()?.edge?;
         let top = self.scroll_target().checked_add_signed(direction)?;
         let row = if direction < 0 {
-            top
+            top + usize::from(self.sticky_prompt(top).is_some())
         } else {
             top + usize::from(self.chat.height - 1)
         };
@@ -210,6 +210,28 @@ impl View {
         }
     }
 
+    fn press_chat(&mut self, row: usize, column: usize, words: bool) {
+        if self.timeline.link(row, column).is_none()
+            && let Some(toggle) = self.timeline.tool_toggle(row, column)
+        {
+            self.pressed_tool = Some((row, column, toggle));
+        }
+        self.drag = Some(Drag {
+            position: (row, column),
+            selection: None,
+            moved: false,
+            words,
+            edge: None,
+        });
+        self.selecting = true;
+        if words {
+            self.extend_selection(row, column);
+            if self.selection().is_some() {
+                self.pressed_tool = None;
+            }
+        }
+    }
+
     pub(super) fn mouse(
         &mut self,
         mouse: MouseEvent,
@@ -221,6 +243,14 @@ impl View {
         let column = usize::from(mouse.column.saturating_sub(self.chat.x));
         let mut row = row_at_pointer
             .unwrap_or_else(|| self.scroll + usize::from(mouse.row.saturating_sub(self.chat.y)));
+        let header = if in_chat && mouse.row == self.chat.top() {
+            self.sticky_prompt(row).map(|prompt| prompt.start)
+        } else {
+            None
+        };
+        if header.is_some() {
+            row = self.visible_top + 1;
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => self.move_scroll(-1),
             MouseEventKind::ScrollDown => self.move_scroll(1),
@@ -229,6 +259,12 @@ impl View {
                 self.selecting = false;
                 self.flash = None;
                 self.pressed_tool = None;
+                if let Some(prompt) = header {
+                    self.last_click = None;
+                    smooth_scroll.reset_motion();
+                    self.set_scroll_target(prompt);
+                    return;
+                }
                 let words = self.last_click.take().is_some_and(|(time, point)| {
                     point == pointer && time.elapsed() <= DOUBLE_CLICK
                 });
@@ -236,27 +272,8 @@ impl View {
                     self.last_click = Some((Instant::now(), pointer));
                 }
                 self.composer.press(pointer, words);
-                if in_chat
-                    && self.timeline.link(row, column).is_none()
-                    && let Some(toggle) = self.timeline.tool_toggle(row, column)
-                {
-                    self.pressed_tool = Some((row, column, toggle));
-                }
                 if in_chat {
-                    self.drag = Some(Drag {
-                        position: (row, column),
-                        selection: None,
-                        moved: false,
-                        words,
-                        edge: None,
-                    });
-                    self.selecting = true;
-                    if words {
-                        self.extend_selection(row, column);
-                        if self.selection().is_some() {
-                            self.pressed_tool = None;
-                        }
-                    }
+                    self.press_chat(row, column, words);
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -268,7 +285,6 @@ impl View {
                 }
                 if let Some(drag) = &mut self.drag {
                     drag.edge = if mouse.row <= self.chat.top() {
-                        row = self.scroll;
                         Some((-1, column))
                     } else if mouse.row >= self.chat.bottom().saturating_sub(1) {
                         row = self.scroll + usize::from(self.chat.height.saturating_sub(1));
@@ -286,6 +302,7 @@ impl View {
                 let selecting = std::mem::take(&mut self.selecting);
                 if let Some((pressed_row, pressed_column, toggle)) = self.pressed_tool.take()
                     && in_chat
+                    && header.is_none()
                     && (pressed_row, pressed_column) == (row, column)
                     && self.timeline.tool_toggle(row, column) == Some(toggle)
                 {
@@ -304,6 +321,7 @@ impl View {
                     {
                         self.copy_selection();
                     } else if in_chat
+                        && header.is_none()
                         && let Some(Link::File(path)) = self.timeline.link(row, column)
                         && let Err(error) = open_file_link(&self.info.cwd, path)
                     {

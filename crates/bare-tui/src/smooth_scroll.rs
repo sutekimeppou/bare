@@ -26,10 +26,42 @@ pub struct SmoothScroll {
     wheel_remainder: i64,
 }
 
+// A fixed row stays outside the pixel region until the next prompt pushes
+// it out. Its identity also tells us when the cached top row needs repainting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Header {
+    Original(usize),
+    Pinned(usize),
+    Leaving(usize),
+    None,
+}
+
+impl Header {
+    pub fn fixed(self) -> bool {
+        matches!(self, Self::Original(_) | Self::Pinned(_))
+    }
+}
+
 struct Region {
-    area: Rect,
+    chat: Rect,
+    header: Header,
     position: i64,
     row: usize,
+}
+
+impl Region {
+    fn area(&self) -> Rect {
+        let mut area = self.chat;
+        if self.header.fixed() {
+            area.y += 1;
+            area.height -= 1;
+        }
+        area
+    }
+
+    fn top(&self, height: i64) -> usize {
+        usize::try_from(self.position / height).unwrap_or_default()
+    }
 }
 
 pub struct RetainedRow {
@@ -67,6 +99,15 @@ struct WheelStep {
 pub struct FrameStep {
     position: i64,
     pub row: usize,
+    pub top: usize,
+    pub area: Rect,
+    pub header: Header,
+}
+
+impl FrameStep {
+    pub fn apply(self, output: &mut impl Write) -> io::Result<()> {
+        scroll_to(output, self.position)
+    }
 }
 
 impl SmoothScroll {
@@ -178,8 +219,11 @@ impl SmoothScroll {
 
     pub fn row_at_pixel(&self, y: i64) -> Option<usize> {
         let region = self.region.as_ref()?;
-        let y = y - i64::from(region.area.top()) * self.cell_height;
-        let height = i64::from(region.area.height) * self.cell_height;
+        let y = y - i64::from(region.chat.top()) * self.cell_height;
+        let height = i64::from(region.chat.height) * self.cell_height;
+        if region.header.fixed() && (0..self.cell_height).contains(&y) {
+            return Some(region.row);
+        }
         (0..height)
             .contains(&y)
             .then(|| usize::try_from((region.position + y) / self.cell_height).unwrap_or_default())
@@ -246,18 +290,20 @@ impl SmoothScroll {
     pub fn prepare(
         &mut self,
         output: &mut impl Write,
-        area: Rect,
+        chat: Option<Rect>,
         target: usize,
         max_row: usize,
-        enabled: bool,
+        header_at: impl FnOnce(usize) -> Header,
         changed_from: Option<usize>,
-    ) -> io::Result<(usize, Option<RetainedRow>)> {
+    ) -> io::Result<(usize, usize, Option<RetainedRow>)> {
         let height = self.cell_height;
         let aligned = (i64::try_from(target).unwrap_or(i64::MAX)).saturating_mul(height);
-        if height == 0 || area.is_empty() || !enabled || aligned > i64::from(i32::MAX) {
+        let Some(chat) =
+            chat.filter(|area| !area.is_empty() && height > 0 && aligned <= i64::from(i32::MAX))
+        else {
             self.remove(output)?;
-            return Ok((target, None));
-        }
+            return Ok((target, target, None));
+        };
 
         // Reset when the requested row changes or when the transcript shrinks
         // past the current pixel position.
@@ -270,7 +316,7 @@ impl SmoothScroll {
         }
         let goal = self.pixel_target.unwrap_or(aligned);
         let restart = self.region.as_ref().is_none_or(|region| {
-            region.area != area
+            region.chat != chat
                 || (!self.is_animating() && region.position != goal)
                 || self
                     .animation
@@ -279,33 +325,43 @@ impl SmoothScroll {
         });
         if restart {
             self.reset_motion();
+            self.region = Some(Region {
+                chat,
+                header: Header::None,
+                position: aligned,
+                row: target,
+            });
+        }
+
+        let region = self.region.as_mut().expect("prepared scroll region");
+        let top = region.top(height);
+        let header = header_at(top);
+        let redefine = restart || region.header != header;
+        region.header = header;
+        let area = region.area();
+        let grid_position = i64::try_from(region.row).unwrap_or(i64::MAX) * height;
+        if redefine {
+            // Changing the fixed row drops Kitty's clipped edge. Rebuild it at
+            // the current pixel position without interrupting wheel motion.
             write!(
                 output,
-                "\x1b]2254;a=d:i=1:x={}:y={}:w={}:h={}:P={aligned}\x1b\\",
+                "\x1b]2254;a=d:i=1:x={}:y={}:w={}:h={}:P={grid_position}\x1b\\",
                 area.x + 1,
                 area.y + 1,
                 area.width,
                 area.height,
             )?;
-            self.region = Some(Region {
-                area,
-                position: aligned,
-                row: target,
-            });
-            return Ok((target, None));
         }
-
-        let region = self.region.as_ref().expect("prepared scroll region");
-        let retained = changed_from.and_then(|first| {
-            let grid_position = i64::try_from(region.row).unwrap_or(i64::MAX) * height;
+        let retained = redefine.then_some(0).or(changed_from).and_then(|first| {
+            let first_row = region.row + usize::from(header.fixed());
             let (row, y, aligned) = match region.position.cmp(&grid_position) {
                 std::cmp::Ordering::Less => (
-                    region.row.checked_sub(1)?,
+                    first_row.checked_sub(1)?,
                     area.top(),
                     grid_position - height,
                 ),
                 std::cmp::Ordering::Greater => (
-                    region.row + usize::from(area.height),
+                    first_row + usize::from(area.height),
                     area.bottom() - 1,
                     grid_position + height,
                 ),
@@ -318,7 +374,7 @@ impl SmoothScroll {
                 position: region.position,
             })
         });
-        Ok((region.row, retained))
+        Ok((region.row, top, retained))
     }
 
     #[expect(
@@ -373,16 +429,18 @@ impl SmoothScroll {
             position / height
         };
         let row = usize::try_from(row).ok()?;
-        Some(FrameStep { position, row })
-    }
-
-    pub fn apply_step(&mut self, output: &mut impl Write, step: FrameStep) -> io::Result<()> {
-        scroll_to(output, step.position)?;
-        let region = self.region.as_mut().expect("active scroll animation");
-        region.position = step.position;
-        region.row = step.row;
+        let region = self.region.as_mut()?;
+        region.position = position;
+        region.row = row;
+        let step = FrameStep {
+            position,
+            row,
+            top: region.top(height),
+            area: region.area(),
+            header: region.header,
+        };
         self.finish_animation();
-        Ok(())
+        Some(step)
     }
 
     fn finish_animation(&mut self) {
