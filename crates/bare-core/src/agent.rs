@@ -39,6 +39,7 @@ struct Chat {
     system_prompt: String,
     usage: SessionUsage,
     python_store: Option<String>,
+    output_dir: tempfile::TempDir,
 }
 
 impl Chat {
@@ -84,6 +85,7 @@ impl Chat {
                 system_prompt,
                 usage,
                 python_store,
+                output_dir: tempfile::tempdir()?,
             },
             view,
         ))

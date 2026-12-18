@@ -94,6 +94,7 @@ pub struct Execution {
     pub classify: bool,
     pub code: String,
     pub capture: Arc<Capture>,
+    pub output_dir: PathBuf,
     pub python_store: Option<String>,
 }
 
@@ -102,6 +103,7 @@ fn worker_command(
     artifacts: &Path,
     socket: Option<&Path>,
     transcript: &Path,
+    output_dir: &Path,
 ) -> Command {
     let mut command = Command::new(interpreter);
     command
@@ -113,6 +115,7 @@ fn worker_command(
         .arg(STORE_VALUE_LIMIT.to_string())
         .arg(STORE_TOTAL_LIMIT.to_string())
         .arg(transcript)
+        .arg(output_dir)
         .env_remove("OPENAI_API_KEY")
         .env_remove("OPENAI_ACCESS_TOKEN")
         .env_remove(bare_proto::TOKEN_ENV)
@@ -143,6 +146,7 @@ pub async fn run(
         classify,
         code,
         capture,
+        output_dir,
         python_store,
     } = execution;
     let interpreter = tokio::select! {
@@ -158,7 +162,13 @@ pub async fn run(
         tokio::fs::write(artifacts.path().join("store-input.json"), snapshot).await?;
     }
 
-    let mut command = worker_command(interpreter, artifacts.path(), socket, &transcript);
+    let mut command = worker_command(
+        interpreter,
+        artifacts.path(),
+        socket,
+        &transcript,
+        &output_dir,
+    );
     if let Some(name) = decision_key_env {
         command.env_remove(name);
     }

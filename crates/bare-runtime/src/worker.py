@@ -16,18 +16,24 @@ from contextlib import nullcontext
 from threading import Lock
 from pathlib import Path
 
-OUTPUT_LIMIT = 24 * 1024
+BASH_LIMIT = 8 * 1024 * 1024
+INLINE_LIMIT = 8 * 1024
+PREVIEW_EDGE = 1024
+SPILL_LIMIT = 32 * 1024 * 1024
+spill_bytes = 0
+spill_lock = Lock()
 artifacts = Path(sys.argv[1])
 image_count = 0
 staged_image_bytes = 0
 image_lock = Lock()
 bridge_socket = sys.argv[2]
-has_decisions = sys.argv[8:] == ["classify"]
 IMAGE_SOURCE_LIMIT = int(sys.argv[3])
 IMAGE_STAGING_LIMIT = int(sys.argv[4])
 STORE_VALUE_LIMIT = int(sys.argv[5])
 STORE_TOTAL_LIMIT = int(sys.argv[6])
 transcript = Path(sys.argv[7])
+output_dir = Path(sys.argv[8])
+has_decisions = sys.argv[9:] == ["classify"]
 STORE_HINT = (
     "Use store() for small state such as IDs, cursors, or summaries. "
     "Use image(path) for images. Keep large data in variables within a call "
@@ -239,24 +245,64 @@ def bash(command):
         with (artifacts / "commands").open("ab") as log:
             log.write(b".")
 
-        data = process.stdout.read(OUTPUT_LIMIT + 1)
-        if len(data) > OUTPUT_LIMIT:
+        data = process.stdout.read(BASH_LIMIT + 1)
+        if len(data) > BASH_LIMIT:
             shutil.copyfileobj(process.stdout, _Discard())
-        output = data[:OUTPUT_LIMIT].decode("utf-8", errors="replace")
-        if len(data) > OUTPUT_LIMIT:
-            output += "\n[Captured output clipped]"
 
         status = process.wait()
         git = git_results(trace)
         shell_bytes += len(source) + len(cwd) + len(json.dumps(git)) + 16
         if shell_bytes <= 1024 * 1024:
             shell_ops.append((cwd, source, status, git))
-        return subprocess.CompletedProcess(command, status, stdout=output)
+        if len(data) > BASH_LIMIT:
+            raise RuntimeError(
+                f"Bash exited with status {status} but output exceeded 8 MiB. Redirect large output to a file."
+            )
+        return subprocess.CompletedProcess(command, status, stdout=data.decode("utf-8", errors="replace"))
 
 
 class _Discard:
     def write(self, _chunk):
         pass
+
+
+def preview(text):
+    global spill_bytes
+    data = text.encode("utf-8", errors="backslashreplace")
+    if len(data) <= INLINE_LIMIT:
+        return text
+
+    with spill_lock:
+        if spill_bytes + len(data) > SPILL_LIMIT:
+            notice = "Full output not saved: 32 MiB per-call limit"
+        else:
+            spill_bytes += len(data)
+            try:
+                with tempfile.NamedTemporaryFile(dir=output_dir, suffix=".txt", delete=False) as file:
+                    file.write(data)
+                notice = f"Full output: {file.name} ({len(data)} bytes)"
+            except OSError as error:
+                notice = f"Full output not saved: {error}"
+
+    head = data[:PREVIEW_EDGE].decode("utf-8", errors="ignore")
+    tail = data[-PREVIEW_EDGE:].decode("utf-8", errors="ignore")
+    return f"{head}\n[{notice}]\n{tail}"
+
+
+class PrintedValue:
+    # Let print format each argument in order, after writing the preceding ones.
+    def __init__(self, value):
+        self.value = value
+
+    def __str__(self):
+        return preview(str(self.value))
+
+
+def show(*values, file=None, **options):
+    target = sys.stdout if file is None else file
+    if target is sys.__stdout__ or target is sys.__stderr__:
+        values = map(PrintedValue, values)
+    print(*values, file=file, **options)
 
 
 def image(path):
@@ -356,6 +402,7 @@ pending = eval(
     {
         "__name__": "__main__",
         "bash": bash,
+        "print": show,
         "transcript": transcript,
         "image": image,
         "mcp": Mcp(),

@@ -138,6 +138,7 @@ impl Agent {
                 code: code.clone(),
                 capture: capture.clone(),
                 python_store: self.chat.python_store.clone(),
+                output_dir: self.chat.output_dir.path().to_owned(),
                 classify: self.decisions.is_some(),
             },
             cwd: self.chat.session.info.cwd.clone(),
