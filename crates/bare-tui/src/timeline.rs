@@ -79,6 +79,7 @@ impl Run {
 enum SpanText {
     Copied(Range<usize>),
     Decoration(String),
+    TableBorder { row_end: usize },
 }
 
 pub struct Span {
@@ -86,6 +87,15 @@ pub struct Span {
     pub width: usize,
     style: Style,
     link: Option<Link>,
+}
+
+pub fn table_border(row_end: usize, style: Style) -> Span {
+    Span {
+        text: SpanText::TableBorder { row_end },
+        width: 1,
+        style,
+        link: None,
+    }
 }
 
 pub fn decoration(text: &str, style: Style) -> Span {
@@ -127,6 +137,24 @@ impl Row {
             spans,
             ..Self::default()
         }
+    }
+
+    fn table_cell(&self, column: usize, bottom: usize) -> Option<Range<usize>> {
+        let mut x = 0;
+        let mut start = None;
+        for span in &self.spans {
+            if let SpanText::TableBorder { row_end } = span.text {
+                if bottom >= row_end || x == column {
+                    return None;
+                }
+                if x > column {
+                    return start.map(|start| start..x);
+                }
+                start = Some(x + span.width);
+            }
+            x += span.width;
+        }
+        None
     }
 
     fn text_in_columns(&self, columns: Range<usize>, copied: &str) -> Option<Range<usize>> {
@@ -175,7 +203,7 @@ impl Row {
             SpanText::Copied(range) => {
                 selection_overlap(before, range) != selection_overlap(after, range)
             }
-            SpanText::Decoration(_) => false,
+            SpanText::Decoration(_) | SpanText::TableBorder { .. } => false,
         })
     }
 
@@ -220,6 +248,7 @@ impl Row {
             };
             match &span.text {
                 SpanText::Decoration(text) => draw(text, span.style),
+                SpanText::TableBorder { .. } => draw("│", span.style),
                 SpanText::Copied(range) => {
                     if let Some(selected) = selection_overlap(selection, range).filter(|s| {
                         copied.is_char_boundary(s.start) && copied.is_char_boundary(s.end)
@@ -368,6 +397,13 @@ impl Timeline {
     ) -> Option<Range<usize>> {
         let (top, left) = anchor.min(pointer);
         let (bottom, right) = anchor.max(pointer);
+        // Wrapped lines share the cell's bounds until the drag crosses a border.
+        let columns = self
+            .rows
+            .get(top)?
+            .table_cell(left, bottom)
+            .filter(|cell| cell.contains(&right))
+            .unwrap_or(0..usize::MAX);
         // Clip to the drag first, then find selectable text inward from both edges.
         let mut rows = self
             .rows
@@ -376,8 +412,8 @@ impl Timeline {
             .take(bottom + 1)
             .skip(top)
             .filter_map(|(y, row)| {
-                let start = if y == top { left } else { 0 };
-                let end = if y == bottom { right + 1 } else { usize::MAX };
+                let start = if y == top { left } else { columns.start };
+                let end = if y == bottom { right + 1 } else { columns.end };
                 row.text_in_columns(start..end, &self.copied)
             });
         let first = rows.next()?;

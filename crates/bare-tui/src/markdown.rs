@@ -5,7 +5,7 @@ use ratatui::style::{Color, Style};
 use unicode_width::UnicodeWidthStr as _;
 
 use super::highlight::Highlighter;
-use super::timeline::{Link, Row, Run, Span, Timeline, decoration};
+use super::timeline::{Link, Row, Run, Span, Timeline, decoration, table_border};
 
 fn parse(text: &str) -> Parser<'_> {
     let options =
@@ -362,9 +362,10 @@ impl Table {
                 .map(ExactSizeIterator::len)
                 .max()
                 .unwrap_or_default();
+            let row_end = document.rows.len() + height;
             for _ in 0..height {
                 let mut row = quote_gutter(quotes);
-                row.push(decoration("│", border()));
+                row.push(table_border(row_end, border()));
                 for ((cell, &limit), alignment) in
                     cells.iter_mut().zip(&widths).zip(&self.alignments)
                 {
@@ -379,7 +380,7 @@ impl Table {
                     row.push(decoration(&" ".repeat(left + 1), Style::default()));
                     row.extend(spans);
                     row.push(decoration(&" ".repeat(vacant - left + 1), Style::default()));
-                    row.push(decoration("│", border()));
+                    row.push(table_border(row_end, border()));
                 }
                 document.rows.push(Row::new(row));
             }
