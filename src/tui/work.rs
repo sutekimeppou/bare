@@ -268,7 +268,6 @@ fn close_rail(rows: &mut [Row], width: usize) {
 
 #[derive(PartialEq)]
 enum Item<'a> {
-    Read,
     Edited,
     Frequency(&'static str),
     Outcome(&'a str),
@@ -308,9 +307,9 @@ fn activity_counts(entries: &[Entry]) -> (Vec<(Item<'_>, u64)>, &'static str) {
         fallback.get_or_insert("Python");
         for action in actions {
             match action {
-                Action::Read(id) => add(Item::Read, u64::from(reads.insert(id))),
+                Action::Read(id) => add(Item::Frequency("explored"), u64::from(reads.insert(id))),
                 Action::Edit(id) => add(Item::Edited, u64::from(edits.insert(id))),
-                Action::Search => add(Item::Frequency("searched"), 1),
+                Action::Search => add(Item::Frequency("explored"), 1),
                 Action::Classify(count) => add(Item::Frequency("classified"), *count),
                 Action::GitInspect => fallback = Some("Checked Git"),
                 Action::Git => add(Item::Ran("Git command"), 1),
@@ -343,7 +342,6 @@ fn activity_summary(entries: &[Entry], width: usize) -> String {
     for (item, count) in items {
         let suffix = if count == 1 { "" } else { "s" };
         let (priority, part) = match item {
-            Item::Read => (1, format!("read {count} file{suffix}")),
             Item::Edited => (2, format!("edited {count} file{suffix}")),
             Item::Frequency(verb) if count == 1 => (1, format!("{verb} once")),
             Item::Frequency(verb) => (1, format!("{verb} {count} times")),
