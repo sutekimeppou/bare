@@ -15,16 +15,29 @@ impl View {
     }
 
     pub(super) fn send(&mut self, prompt: Prompt) -> Result<()> {
-        let cancel = CancellationToken::new();
-        self.command(Command::Send {
-            prompt,
-            cancel: cancel.clone(),
-            steering: self.steering.clone(),
-        })?;
-        self.cancel = Some(cancel);
-        self.status = Status::Working(Some("Waiting"));
+        self.start_turn(Some(prompt))?;
         self.top = None;
         self.drag = None;
+        Ok(())
+    }
+
+    fn start_turn(&mut self, prompt: Option<Prompt>) -> Result<()> {
+        let cancel = CancellationToken::new();
+        let steering = self.steering.clone();
+        let command = match prompt {
+            Some(prompt) => Command::Send {
+                prompt,
+                cancel: cancel.clone(),
+                steering,
+            },
+            None => Command::Wake {
+                cancel: cancel.clone(),
+                steering,
+            },
+        };
+        self.command(command)?;
+        self.cancel = Some(cancel);
+        self.status = Status::Working(Some("Waiting"));
         Ok(())
     }
 
@@ -184,6 +197,14 @@ impl View {
     ) -> Result<()> {
         match event {
             app::Event::Background(task) => self.tasks.push(task),
+            app::Event::Wake => {
+                if !self.status.is_working() && !self.switching_chat {
+                    self.start_turn(None)?;
+                    self.work_started = Some(Instant::now());
+                    self.work_seconds = 0;
+                    self.rebuild = true;
+                }
+            }
 
             app::Event::Chats(result) => {
                 self.saved_chats_load = false;

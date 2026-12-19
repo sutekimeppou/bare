@@ -181,7 +181,7 @@ impl Agent {
     async fn call_model(
         &mut self,
         cancel: &CancellationToken,
-        prompt_id: Uuid,
+        prompt_id: Option<Uuid>,
         steering: &Steering,
     ) -> (Option<Result<Response>>, bool) {
         self.emit(Event::Status(Some("Waiting")));
@@ -221,9 +221,7 @@ impl Agent {
         loop {
             let command = tokio::select! {
                 done = self.jobs.next(), if self.jobs.active() => {
-                    if let Err(err) = self.complete(done, None) {
-                        self.emit(Event::MetricsError(format!("Could not save Python result: {err:#}")));
-                    }
+                    self.complete_idle(done);
                     self.release_idle();
                     continue;
                 }
@@ -257,7 +255,13 @@ impl Agent {
                     prompt,
                     cancel,
                     steering,
-                } => self.turn(prompt, &cancel, &steering, &mut commands).await,
+                } => {
+                    self.turn(Some(prompt), &cancel, &steering, &mut commands)
+                        .await
+                }
+                Command::Wake { cancel, steering } => {
+                    self.turn(None, &cancel, &steering, &mut commands).await
+                }
                 Command::McpAuth(name, action) => {
                     self.mcp_auth(&name, action, &mut login).await;
                     continue;
@@ -489,12 +493,19 @@ impl Agent {
 
     async fn turn(
         &mut self,
-        prompt: Prompt,
+        prompt: Option<Prompt>,
         cancel: &CancellationToken,
         steering: &Steering,
         commands: &mut Peekable<impl Stream<Item = Command> + Unpin>,
     ) -> Result<Outcome> {
-        let mut prompt_id = self.append_prompt(prompt)?;
+        let mut prompt_id = match prompt {
+            Some(prompt) => Some(self.append_prompt(prompt)?),
+            None if !self.jobs.has_notices() => return Ok(Outcome::Done),
+            None => {
+                self.prepare_write()?;
+                None
+            }
+        };
         let mut work_since = Instant::now();
 
         loop {
@@ -511,7 +522,7 @@ impl Agent {
                 let Some(prompt) = steering.pending().pop_front() else {
                     break;
                 };
-                prompt_id = self.append_prompt(prompt)?;
+                prompt_id = Some(self.append_prompt(prompt)?);
                 work_since = Instant::now();
             }
             self.notify_completed()?;
@@ -557,7 +568,10 @@ impl Agent {
             }
             self.emit(Event::ClearDraft);
 
-            self.collect_jobs()?;
+            // Leave completions during a final response for the idle wake path.
+            if has_calls {
+                self.collect_jobs()?;
+            }
             let mut results = Vec::new();
             for call in calls {
                 let id = call["call_id"]

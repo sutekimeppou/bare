@@ -26,6 +26,8 @@ const MAX_COMPLETED: usize = 16;
 #[derive(Deserialize)]
 struct Python {
     code: String,
+    #[serde(default)]
+    background: bool,
 }
 #[derive(Deserialize)]
 struct Wait {
@@ -70,6 +72,10 @@ impl Default for Jobs {
 impl Jobs {
     pub(super) fn active(&self) -> bool {
         !self.running.is_empty()
+    }
+
+    pub(super) fn has_notices(&self) -> bool {
+        !self.notices.is_empty()
     }
 
     pub(super) async fn next(&mut self) -> Completion {
@@ -155,14 +161,22 @@ impl Agent {
         }
         while self.jobs.active() {
             let done = self.jobs.next().await;
-            if let Err(error) = self.complete(done, None) {
-                self.emit(Event::MetricsError(format!(
-                    "Could not save Python result: {error:#}"
-                )));
-            }
+            self.complete_idle(done);
         }
         self.jobs.completed.clear();
         self.jobs.notices.clear();
+    }
+
+    pub(super) fn complete_idle(&mut self, done: Completion) {
+        let before = self.jobs.notices.len();
+        if let Err(error) = self.complete(done, None).and_then(|_| self.collect_jobs()) {
+            self.emit(Event::MetricsError(format!(
+                "Could not save Python result: {error:#}"
+            )));
+        }
+        if self.jobs.notices.len() > before {
+            self.emit(Event::Wake);
+        }
     }
 
     pub(super) fn collect_jobs(&mut self) -> Result<()> {
@@ -172,7 +186,7 @@ impl Agent {
         Ok(())
     }
 
-    pub(super) fn complete(
+    fn complete(
         &mut self,
         done: Completion,
         observing: Option<(u64, &mut Instant)>,
@@ -199,7 +213,9 @@ impl Agent {
         if self.jobs.completed.len() == MAX_COMPLETED {
             self.jobs.completed.pop_front();
         }
-        self.jobs.notices.push(id);
+        if !job.cancel.is_cancelled() {
+            self.jobs.notices.push(id);
+        }
         self.jobs.completed.push_back((id, result));
         Ok(None)
     }
@@ -266,14 +282,18 @@ impl Agent {
         Ok(result)
     }
 
-    fn start(&mut self, call: &Value) -> Result<Wait> {
+    fn start(&mut self, call: &Value) -> Result<(Wait, bool)> {
         let args = call["arguments"].as_str().unwrap_or_default();
         match call["name"].as_str() {
-            Some("python") => Ok(Wait {
-                id: self.launch(serde_json::from_str::<Python>(args)?.code)?,
-                terminate: false,
-            }),
-            Some("wait") => Ok(serde_json::from_str(args)?),
+            Some("python") => {
+                let Python { code, background } = serde_json::from_str(args)?;
+                let wait = Wait {
+                    id: self.launch(code)?,
+                    terminate: false,
+                };
+                Ok((wait, background))
+            }
+            Some("wait") => Ok((serde_json::from_str(args)?, false)),
             _ => anyhow::bail!("Use python or wait"),
         }
     }
@@ -289,11 +309,15 @@ impl Agent {
             let skipped = ToolResult::failure("Skipped tool", "Interrupted before execution.");
             return self.activity(None, skipped, take_work_time(since, Instant::now()));
         }
-        let Wait { id, mut terminate } = match self.start(call) {
+        let (Wait { id, mut terminate }, background) = match self.start(call) {
             Ok(wait) => wait,
             Err(error) => return self.tool_error(format!("{error:#}"), since),
         };
+        if background {
+            return self.detach(id, String::new(), since);
+        }
         if let Some(index) = self.jobs.completed.iter().position(|(key, _)| *key == id) {
+            self.jobs.notices.retain(|&key| key != id);
             return Ok(self.jobs.completed.remove(index).expect("located result").1);
         }
         let Some(job) = self.jobs.running.get(&id) else {
@@ -324,8 +348,13 @@ impl Agent {
                 () = steering.ready(), if !terminate => break,
             }
         }
+        let detail = self.jobs.running[&id].capture.take(false);
+        self.detach(id, detail, since)
+    }
+
+    fn detach(&mut self, id: u64, detail: String, since: &mut Instant) -> Result<ToolResult> {
         let job = self.jobs.running.get_mut(&id).expect("running");
-        if foreground {
+        if !job.background {
             job.background = true;
             let _ = self.events.send(Event::Background(BackgroundTask {
                 task: job.task.abort_handle(),
@@ -337,7 +366,7 @@ impl Agent {
         }
         let result = ToolResult {
             summary: format!("Execution running with ID {id}"),
-            detail: job.capture.take(false),
+            detail,
             ..ToolResult::default()
         };
         let code = job.code.clone();

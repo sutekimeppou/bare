@@ -67,6 +67,10 @@ pub enum Command {
         cancel: tokio_util::sync::CancellationToken,
         steering: Steering,
     },
+    Wake {
+        cancel: tokio_util::sync::CancellationToken,
+        steering: Steering,
+    },
     SetModel(String),
     SetEffort(String),
     Fork,
@@ -78,6 +82,7 @@ pub enum Command {
 
 pub enum Event {
     Background(BackgroundTask),
+    Wake,
     Chats(Result<(Vec<SavedChat>, usize)>),
     Attached(Uuid, Result<Paste>),
     Entry(Entry),
