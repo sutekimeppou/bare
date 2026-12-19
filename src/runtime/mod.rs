@@ -59,6 +59,22 @@ impl ToolResult {
         }
     }
 
+    pub fn append_images(&mut self, images: Vec<String>) {
+        let mut remaining =
+            ENCODED_IMAGE_LIMIT - self.images.iter().map(String::len).sum::<usize>();
+        for image in images {
+            if image.len() > remaining {
+                append_line(
+                    &mut self.detail,
+                    "Omitted remaining background images: encoded images would exceed 16 MiB for this run.",
+                );
+                break;
+            }
+            remaining -= image.len();
+            self.images.push(image);
+        }
+    }
+
     #[must_use]
     pub fn output(&self, context: Option<&str>) -> Value {
         let mut text = if self.detail.is_empty() {

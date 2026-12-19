@@ -4,7 +4,7 @@ use crate::chat::Entry;
 use crate::runtime::{Capture, Execution, ToolResult};
 use crate::session::WorkingCopy;
 use crate::{
-    bridge::Bridge,
+    bridge::{Bridge, Wait},
     decisions::{DecisionCalls, Decisions},
 };
 use anyhow::{Result, ensure};
@@ -16,7 +16,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -29,14 +29,9 @@ struct Python {
     #[serde(default)]
     background: bool,
 }
-#[derive(Deserialize)]
-struct Wait {
-    id: u64,
-    #[serde(default)]
-    terminate: bool,
-}
 
 struct Running {
+    waiter: Option<oneshot::Sender<ToolResult>>,
     code: String,
     task: AbortOnDropHandle<()>,
     cancel: CancellationToken,
@@ -48,6 +43,8 @@ struct Running {
 pub(super) struct Jobs {
     next_id: u64,
     running: BTreeMap<u64, Running>,
+    waits: mpsc::UnboundedSender<Wait>,
+    requests: mpsc::UnboundedReceiver<Wait>,
     send: mpsc::UnboundedSender<Completion>,
     results: mpsc::UnboundedReceiver<Completion>,
     notices: Vec<u64>,
@@ -57,9 +54,12 @@ pub(super) struct Jobs {
 type Completion = (u64, ToolResult);
 impl Default for Jobs {
     fn default() -> Self {
+        let (waits, requests) = mpsc::unbounded_channel();
         let (send, results) = mpsc::unbounded_channel();
         Self {
             next_id: 0,
+            waits,
+            requests,
             running: BTreeMap::new(),
             send,
             results,
@@ -79,14 +79,47 @@ impl Jobs {
     }
 
     pub(super) async fn next(&mut self) -> Completion {
-        self.results.recv().await.expect("jobs owns sender")
+        loop {
+            tokio::select! {
+                biased;
+                Some(request) = self.requests.recv() => self.wait(request),
+                Some(done) = self.results.recv() => return done,
+            }
+        }
+    }
+
+    fn wait(&mut self, request: Wait) {
+        let Wait {
+            id,
+            terminate,
+            reply,
+        } = request;
+        if reply.is_closed() {
+            return;
+        }
+        if let Some(job) = self.running.get_mut(&id) {
+            if terminate {
+                job.cancel.cancel();
+            }
+            if job.waiter.as_ref().is_none_or(oneshot::Sender::is_closed) {
+                job.waiter = Some(reply);
+            }
+        } else if let Some(index) = self.completed.iter().position(|(key, _)| *key == id) {
+            let (_, result) = self.completed.remove(index).expect("located result");
+            if let Err(result) = reply.send(result) {
+                self.completed.insert(index, (id, result));
+            } else {
+                self.notices.retain(|&key| key != id);
+            }
+        }
     }
 }
 
 impl Agent {
-    fn launch(&mut self, code: String) -> Result<u64> {
+    fn launch(&mut self, Python { code, background }: Python) -> Result<u64> {
+        // A foreground Python call must still be able to wait at the background limit.
         ensure!(
-            self.jobs.running.len() < MAX_RUNNING,
+            self.jobs.running.len() < MAX_RUNNING + usize::from(!background),
             "Already running {MAX_RUNNING} executions; wait for one first."
         );
         let transcript = self.chat.context.working_copy()?;
@@ -105,9 +138,13 @@ impl Agent {
         };
         let mcp = self.mcp.clone();
         let decisions = self.decisions.clone();
-        let bridge = (!self.mcp_prompt.is_empty() || decisions.is_some())
-            .then(Bridge::bind)
-            .transpose()?;
+        let id = self.jobs.next_id + 1;
+        let bridge = (self.jobs.active()
+            || !self.jobs.completed.is_empty()
+            || !self.mcp_prompt.is_empty()
+            || decisions.is_some())
+        .then(|| Bridge::bind(id, self.jobs.waits.clone()))
+        .transpose()?;
         let worker = async move {
             let run = execution.run(bridge.as_ref().map(Bridge::path), decisions.as_deref());
             let Some(bridge) = bridge.as_ref() else {
@@ -127,10 +164,10 @@ impl Agent {
                 result.actions.push(crate::chat::Action::Classify(count));
             }
             result.mcp_calls = servers;
+            result.append_images(bridge.take_images());
             Ok(result)
         };
-        self.jobs.next_id += 1;
-        let id = self.jobs.next_id;
+        self.jobs.next_id = id;
         let send = self.jobs.send.clone();
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
             use futures_util::FutureExt as _;
@@ -150,6 +187,7 @@ impl Agent {
                 capture,
                 transcript,
                 background: false,
+                waiter: None,
             },
         );
         Ok(id)
@@ -180,6 +218,9 @@ impl Agent {
     }
 
     pub(super) fn collect_jobs(&mut self) -> Result<()> {
+        while let Ok(request) = self.jobs.requests.try_recv() {
+            self.jobs.wait(request);
+        }
         while let Ok(done) = self.jobs.results.try_recv() {
             self.complete(done, None)?;
         }
@@ -210,6 +251,12 @@ impl Agent {
         if elapsed.is_some() {
             return Ok(Some(result));
         }
+        if let Some(waiter) = job.waiter {
+            match waiter.send(result) {
+                Ok(()) => return Ok(None),
+                Err(unclaimed) => result = unclaimed,
+            }
+        }
         if self.jobs.completed.len() == MAX_COMPLETED {
             self.jobs.completed.pop_front();
         }
@@ -231,7 +278,7 @@ impl Agent {
         }
         if !summaries.is_empty() {
             let content = format!(
-                "{}\nUse wait to collect remaining output.",
+                "{}\nUse `print(wait(id))` in Python to collect remaining output.",
                 summaries.join("\n")
             );
             self.chat.context.append(vec![
@@ -282,22 +329,6 @@ impl Agent {
         Ok(result)
     }
 
-    fn start(&mut self, call: &Value) -> Result<(Wait, bool)> {
-        let args = call["arguments"].as_str().unwrap_or_default();
-        match call["name"].as_str() {
-            Some("python") => {
-                let Python { code, background } = serde_json::from_str(args)?;
-                let wait = Wait {
-                    id: self.launch(code)?,
-                    terminate: false,
-                };
-                Ok((wait, background))
-            }
-            Some("wait") => Ok((serde_json::from_str(args)?, false)),
-            _ => anyhow::bail!("Use python or wait"),
-        }
-    }
-
     pub(super) async fn run_tool(
         &mut self,
         call: &Value,
@@ -309,28 +340,24 @@ impl Agent {
             let skipped = ToolResult::failure("Skipped tool", "Interrupted before execution.");
             return self.activity(None, skipped, take_work_time(since, Instant::now()));
         }
-        let (Wait { id, mut terminate }, background) = match self.start(call) {
-            Ok(wait) => wait,
+        if call["name"] != "python" {
+            return self.tool_error("Use python".into(), since);
+        }
+        let args = call["arguments"].as_str().unwrap_or_default();
+        let python: Python = match serde_json::from_str(args) {
+            Ok(python) => python,
+            Err(error) => return self.tool_error(error.to_string(), since),
+        };
+        let background = python.background;
+        let id = match self.launch(python) {
+            Ok(id) => id,
             Err(error) => return self.tool_error(format!("{error:#}"), since),
         };
         if background {
             return self.detach(id, String::new(), since);
         }
-        if let Some(index) = self.jobs.completed.iter().position(|(key, _)| *key == id) {
-            self.jobs.notices.retain(|&key| key != id);
-            return Ok(self.jobs.completed.remove(index).expect("located result").1);
-        }
-        let Some(job) = self.jobs.running.get(&id) else {
-            return self.tool_error(
-                format!("Unknown or already collected execution #{id}"),
-                since,
-            );
-        };
         self.emit(Event::Status(Some("Running")));
-        let foreground = !job.background;
-        if terminate {
-            job.cancel.cancel();
-        }
+        let mut terminate = false;
         loop {
             tokio::select! {
                 biased;
@@ -340,8 +367,6 @@ impl Agent {
                     }
                 }
                 () = cancel.cancelled(), if !terminate => {
-                    // Esc stops a foreground command, but only detaches a wait.
-                    if !foreground { break; }
                     self.jobs.running[&id].cancel.cancel();
                     terminate = true;
                 }

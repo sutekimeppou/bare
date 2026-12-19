@@ -190,7 +190,7 @@ impl OpenAi {
                 "tools": [{
                     "type": "function",
                     "name": "python",
-                    "description": format!("Run Python in a fresh process, in the foreground by default. `background: true` starts it in the background and wakes you automatically when it finishes. Scripts support top-level `await` and can use `asyncio` to run tasks concurrently within a single tool call. `bash(command, cwd=None)` returns shell output in `.stdout`. Python helpers such as `bash` and `mcp.call` are synchronous; use `asyncio.to_thread` to run blocking helpers concurrently. Attach images with `image(path)`. `prelude` is a private `pathlib.Path` to session Python source (64 KiB UTF-8) run before each call in the same globals. Startup errors print a traceback but the call still runs. `store(key, value)` and `load(key)` keep JSON values across calls in this session. Limits in UTF-8 bytes: {} per serialized value, {} total including keys. Delete with `store(key, None)`. To install a third-party package, run `bare python add <package>`.", crate::runtime::STORE_VALUE_LIMIT, crate::runtime::STORE_TOTAL_LIMIT),
+                    "description": format!("Run Python in a fresh process, in the foreground by default. `background: true` starts it in the background and wakes you automatically when it finishes. `wait(id, terminate=False)` returns the remaining output as text once and attaches any images. Use `print(wait(id))` to see it, or `terminate=True` to stop the execution and its subprocesses first. Scripts support top-level `await` and can use `asyncio` to run tasks concurrently within a single tool call. `bash(command, cwd=None)` returns shell output in `.stdout`. Python helpers such as `bash` and `mcp.call` are synchronous; use `asyncio.to_thread` to run blocking helpers concurrently. Attach images with `image(path)`. `prelude` is a private `pathlib.Path` to session Python source (64 KiB UTF-8) run before each call in the same globals. Startup errors print a traceback but the call still runs. `store(key, value)` and `load(key)` keep JSON values across calls in this session. Limits in UTF-8 bytes: {} per serialized value, {} total including keys. Delete with `store(key, None)`. To install a third-party package, run `bare python add <package>`.", crate::runtime::STORE_VALUE_LIMIT, crate::runtime::STORE_TOTAL_LIMIT),
                     "strict": false,
                     "parameters": {
                         "type": "object",
@@ -199,20 +199,6 @@ impl OpenAi {
                             "background": {"type": "boolean", "default": false}
                         },
                         "required": ["code"],
-                        "additionalProperties": false
-                    }
-                }, {
-                    "type": "function",
-                    "name": "wait",
-                    "description": "Wait for a background execution and collect its remaining output. Set `terminate: true` to stop it and its subprocesses.",
-                    "strict": false,
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "integer"},
-                            "terminate": {"type": "boolean"}
-                        },
-                        "required": ["id"],
                         "additionalProperties": false
                     }
                 }]

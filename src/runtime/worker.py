@@ -279,6 +279,15 @@ class Mcp:
         return _rpc(b"M", payload)
 
 
+def wait(id, terminate=False):
+    """Collect a background execution once, optionally stopping it first."""
+    if type(id) is not int or id <= 0 or not isinstance(terminate, bool):
+        raise ValueError("Expected a positive execution ID and a boolean terminate flag")
+    if not bridge_socket:
+        raise RuntimeError(f"Unknown or already collected execution #{id}")
+    return _rpc(b"W", json.dumps({"id": id, "terminate": terminate}).encode())
+
+
 def classify(model, state, questions):
     if not isinstance(state, dict) or not isinstance(questions, dict):
         raise TypeError("state and questions must be dicts")
@@ -318,6 +327,7 @@ atexit.register(save_activity)
 namespace = {
     "__name__": "__main__",
     "bash": bash,
+    "wait": wait,
     "print": show,
     "transcript": transcript,
     "prelude": prelude,
