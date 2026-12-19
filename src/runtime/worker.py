@@ -145,16 +145,17 @@ def audit(event, args):
             pass
 
 
-def bash(command):
+def bash(command, cwd=None):
     """Run Bash and capture stdout and stderr in stdout."""
     global shell_bytes
     try:
-        cwd = os.getcwd()
+        effective_cwd = os.path.abspath(os.fsdecode(cwd)) if cwd is not None else os.getcwd()
     except FileNotFoundError:
-        cwd = ""
-    source = os.fsdecode(command) if cwd else ""
+        effective_cwd = ""
+    source = os.fsdecode(command) if effective_cwd else ""
     with subprocess.Popen(
         ["bash", "-c", command],
+        cwd=cwd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -167,9 +168,9 @@ def bash(command):
             shutil.copyfileobj(process.stdout, _Discard())
 
         status = process.wait()
-        shell_bytes += len(source) + len(cwd) + 16
+        shell_bytes += len(source) + len(effective_cwd) + 16
         if shell_bytes <= 1024 * 1024:
-            shell_ops.append((cwd, source, status))
+            shell_ops.append((effective_cwd, source, status))
         if len(data) > BASH_LIMIT:
             raise RuntimeError(
                 f"Bash exited with status {status} but output exceeded 8 MiB. Redirect large output to a file."
