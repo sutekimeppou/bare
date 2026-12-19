@@ -86,9 +86,16 @@ pub async fn dispatch(
             let request = CallToolRequestParams::new(tool).with_arguments(arguments);
             let result = timeout(client.limit, client.peer.call_tool(request))
                 .await
-                .with_context(|| format!("MCP call to {server} timed out"))?
-                .with_context(|| format!("MCP call to {server} failed"))?;
-            Ok(serde_json::to_value(result)?)
+                .with_context(|| format!("MCP call to {server} timed out"))?;
+            match result {
+                Ok(result) => Ok(serde_json::to_value(result)?),
+                Err(error) => {
+                    if super::is_transport_error(&error) {
+                        client.invalidate().await;
+                    }
+                    Err(super::service_error(&server, "call", error))
+                }
+            }
         }
     }
 }

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::process::{ProcessGroup, detach, remove_secrets};
@@ -13,9 +14,9 @@ use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use rmcp::model::{ProtocolVersion, Tool};
-use rmcp::service::{ClientInitializeError, Peer, RoleClient, RunningService};
+use rmcp::service::{ClientInitializeError, Peer, RoleClient, RunningService, ServiceError};
 use rmcp::transport::TokioChildProcess;
-use rmcp::transport::auth::AuthClient;
+use rmcp::transport::auth::{AuthClient, AuthError};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClient, StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
@@ -75,7 +76,10 @@ pub enum Cli {
     Logout { server: String },
 }
 
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
 struct Connection {
+    id: u64,
     service: RunningService<RoleClient, ()>,
     _process: Option<ProcessGroup>,
     client: Client,
@@ -122,14 +126,28 @@ fn lifecycle() -> ClientLifecycleMode {
 struct Client {
     peer: Peer<RoleClient>,
     limit: Duration,
+    link: Arc<Link>,
+    id: u64,
 }
 
 impl Client {
-    async fn tools(&self) -> Result<Vec<Tool>> {
+    async fn list_tools(&self) -> Result<std::result::Result<Vec<Tool>, ServiceError>> {
         timeout(self.limit, self.peer.list_all_tools())
             .await
-            .context("Listing MCP tools timed out")?
-            .context("Could not list MCP tools")
+            .context("Listing MCP tools timed out")
+    }
+
+    async fn invalidate(&self) {
+        let stale = {
+            let mut slot = self.link.connection.lock().await;
+            slot.take_if(|connection| connection.id == self.id)
+        };
+        if let Some(mut connection) = stale {
+            let _ = connection
+                .service
+                .close_with_timeout(Duration::from_secs(2))
+                .await;
+        }
     }
 }
 
@@ -138,6 +156,7 @@ impl Connection {
         service: RunningService<RoleClient, ()>,
         process: Option<ProcessGroup>,
         limit: Duration,
+        link: Arc<Link>,
     ) -> Self {
         let peer = service.peer().clone();
         // The SDK caches each page per peer, respecting ttlMs (including zero) and cacheScope.
@@ -149,11 +168,60 @@ impl Connection {
             config = config.with_default_ttl(Duration::from_secs(30));
         }
         peer.set_response_cache_config(config).await;
+        let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         Self {
-            client: Client { peer, limit },
+            id,
+            client: Client {
+                peer,
+                limit,
+                link,
+                id,
+            },
             service,
             _process: process,
         }
+    }
+}
+
+struct Connector {
+    name: String,
+    server: Result<McpServer>,
+    limit: Duration,
+    link: Arc<Link>,
+    root: PathBuf,
+    cwd: PathBuf,
+    http: reqwest::Client,
+    hidden_env: Option<String>,
+}
+
+impl Connector {
+    async fn client(&self) -> Result<Client> {
+        let server = match &self.server {
+            Ok(server) => server,
+            Err(error) => anyhow::bail!("{error:#}"),
+        };
+        let mut slot = self.link.connection.lock().await;
+        ensure!(!self.link.closed.is_cancelled(), "MCP connection closed");
+        if let Some(connection) = slot.as_ref().filter(|c| !c.service.is_closed()) {
+            return Ok(connection.client.clone());
+        }
+        let connect = Mcp::connect(
+            &self.root,
+            &self.cwd,
+            self.http.clone(),
+            &self.name,
+            server,
+            self.limit,
+            self.hidden_env.as_deref(),
+            self.link.clone(),
+        );
+        let connection = tokio::select! {
+            biased;
+            () = self.link.closed.cancelled() => anyhow::bail!("MCP connection closed"),
+            result = timeout(self.limit, connect) => result
+                .with_context(|| format!("Connecting to MCP server {} timed out", self.name))??,
+        };
+        Ok(slot.insert(connection).client.clone())
     }
 }
 
@@ -374,44 +442,54 @@ impl Mcp {
         }
     }
 
-    fn tools(&mut self, name: &str) -> impl Future<Output = Result<Vec<Tool>>> + use<> {
-        let client = self.client(name);
-        async move { client.await?.tools().await }
-    }
-
-    // The picker and concurrent Python calls share one lazy connection per server.
-    fn client(&mut self, name: &str) -> impl Future<Output = Result<Client>> + use<> {
+    fn connector(&mut self, name: &str) -> Connector {
         let server = self.server(name).cloned();
         let limit = self.timeout(name);
         let name = name.to_owned();
         let link = self.links.entry(name.clone()).or_default().clone();
-        let root = self.root.clone();
-        let cwd = self.cwd.clone();
-        let http = self.http.clone();
-        let hidden_env = self.hidden_env.clone();
-        async move {
-            let server = server?;
-            let mut slot = link.connection.lock().await;
-            ensure!(!link.closed.is_cancelled(), "MCP connection closed");
-            if let Some(connection) = slot.as_ref().filter(|c| !c.service.is_closed()) {
-                return Ok(connection.client.clone());
-            }
-            let connect = Self::connect(
-                &root,
-                &cwd,
-                http,
-                &name,
-                &server,
-                limit,
-                hidden_env.as_deref(),
-            );
-            let connection = tokio::select! {
-                biased;
-                () = link.closed.cancelled() => anyhow::bail!("MCP connection closed"),
-                result = timeout(limit, connect) => result.with_context(|| format!("Connecting to MCP server {name} timed out"))??,
-            };
-            Ok(slot.insert(connection).client.clone())
+        Connector {
+            name,
+            server,
+            limit,
+            link,
+            root: self.root.clone(),
+            cwd: self.cwd.clone(),
+            http: self.http.clone(),
+            hidden_env: self.hidden_env.clone(),
         }
+    }
+
+    fn tools(&mut self, name: &str) -> impl Future<Output = Result<Vec<Tool>>> + use<> {
+        let connector = self.connector(name);
+        async move {
+            let client = connector.client().await?;
+            match client.list_tools().await? {
+                Ok(tools) => Ok(tools),
+                Err(error) if is_transport_error(&error) => {
+                    client.invalidate().await;
+                    if needs_auth(&error) {
+                        return Err(service_error(&connector.name, "tools", error));
+                    }
+                    let client = connector.client().await?;
+                    match client.list_tools().await? {
+                        Ok(tools) => Ok(tools),
+                        Err(error) => {
+                            if is_transport_error(&error) {
+                                client.invalidate().await;
+                            }
+                            Err(service_error(&connector.name, "tools", error))
+                        }
+                    }
+                }
+                Err(error) => Err(service_error(&connector.name, "tools", error)),
+            }
+        }
+    }
+
+    // The picker and concurrent Python calls share one lazy connection per server.
+    fn client(&mut self, name: &str) -> impl Future<Output = Result<Client>> + use<> {
+        let connector = self.connector(name);
+        async move { connector.client().await }
     }
 
     async fn connect(
@@ -422,6 +500,7 @@ impl Mcp {
         server: &McpServer,
         limit: Duration,
         hidden_env: Option<&str>,
+        link: Arc<Link>,
     ) -> Result<Connection> {
         if let Some(url) = &server.url {
             let (config, authorization) = http_config(url, server)?;
@@ -440,7 +519,7 @@ impl Mcp {
                 None => serve_http(http, config).await,
             }
             .map_err(|error| connection_error(name, *error))?;
-            return Ok(Connection::new(service, None, limit).await);
+            return Ok(Connection::new(service, None, limit, link).await);
         }
 
         let executable = expand_home(
@@ -473,7 +552,7 @@ impl Mcp {
             ().serve_with_lifecycle(transport, lifecycle())
                 .await
                 .map_err(|error| connection_error(name, error))?;
-        Ok(Connection::new(service, group, limit).await)
+        Ok(Connection::new(service, group, limit, link).await)
     }
 
     fn auth_state(&self, name: &str) -> AuthState {
@@ -596,9 +675,94 @@ fn http_config(
     Ok((config, authorization))
 }
 
-fn connection_error(name: &str, error: ClientInitializeError) -> anyhow::Error {
-    if error.auth_challenge().is_some() {
-        return anyhow::anyhow!("Run `bare mcp login {name}`.").context("Authorization required");
+fn is_transport_error(error: &ServiceError) -> bool {
+    matches!(
+        error,
+        ServiceError::TransportSend(_) | ServiceError::TransportClosed
+    )
+}
+
+fn auth_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a AuthError> {
+    let mut current = Some(error);
+    while let Some(err) = current {
+        if let Some(auth) = err.downcast_ref::<AuthError>()
+            && matches!(
+                auth,
+                AuthError::AuthorizationRequired
+                    | AuthError::AuthorizationFailed(_)
+                    | AuthError::TokenRefreshFailed(_)
+                    | AuthError::TokenRefreshRejected(_)
+            )
+        {
+            return Some(auth);
+        }
+        current = err.source();
     }
-    anyhow::Error::new(error).context(format!("Could not connect to MCP server {name}"))
+    None
+}
+
+fn service_auth_error(error: &ServiceError) -> Option<&AuthError> {
+    match error {
+        ServiceError::TransportSend(transport) => auth_error(transport.error.as_ref()),
+        _ => None,
+    }
+}
+
+fn needs_auth(error: &ServiceError) -> bool {
+    error.is_authorization_required()
+        || error.auth_challenge().is_some()
+        || service_auth_error(error).is_some()
+}
+
+fn leaf_message(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut current = error;
+    while let Some(source) = current.source() {
+        current = source;
+    }
+    current.to_string()
+}
+
+fn auth_required_error(name: &str, auth: Option<&AuthError>) -> anyhow::Error {
+    let message = match auth {
+        Some(auth) if !matches!(auth, AuthError::AuthorizationRequired) => {
+            format!("Use /mcp or run `bare mcp login {name}` ({auth}).")
+        }
+        _ => format!("Use /mcp or run `bare mcp login {name}`."),
+    };
+    anyhow::anyhow!(message).context("Authorization required")
+}
+
+fn service_error(name: &str, action: &str, error: ServiceError) -> anyhow::Error {
+    if needs_auth(&error) {
+        return auth_required_error(name, service_auth_error(&error));
+    }
+    match error {
+        ServiceError::TransportClosed => anyhow::anyhow!("MCP connection to {name} closed"),
+        ServiceError::TransportSend(transport) => {
+            let detail = leaf_message(transport.error.as_ref());
+            anyhow::anyhow!("{detail}").context(format!("MCP {action} for {name} failed"))
+        }
+        other => anyhow::anyhow!("{other}").context(format!("MCP {action} for {name} failed")),
+    }
+}
+
+fn connection_error(name: &str, error: ClientInitializeError) -> anyhow::Error {
+    if let ClientInitializeError::LegacyFallbackFailed { fallback, .. } = error {
+        return connection_error(name, *fallback);
+    }
+    let transport_auth = match &error {
+        ClientInitializeError::TransportError { error, .. } => auth_error(error.error.as_ref()),
+        _ => None,
+    };
+    if error.is_authorization_required()
+        || error.auth_challenge().is_some()
+        || transport_auth.is_some()
+    {
+        return auth_required_error(name, transport_auth);
+    }
+    let detail = match &error {
+        ClientInitializeError::TransportError { error, .. } => leaf_message(error.error.as_ref()),
+        _ => error.to_string(),
+    };
+    anyhow::anyhow!("{detail}").context(format!("Could not connect to MCP server {name}"))
 }
