@@ -180,7 +180,7 @@ impl Execution {
             append_line(&mut detail, &format!("Python exited with {status}."));
         }
 
-        let (python_store, prelude) = if interrupted.is_none() && status.success() {
+        let (python_store, prelude) = if interrupted.is_none() {
             let edit = match read_snapshot(&prelude_path, PRELUDE_LIMIT)
                 .await
                 .context("Expected a regular UTF-8 file up to 64 KiB")
