@@ -6,7 +6,7 @@ impl View {
             return;
         }
         let toggle = ToolToggle::Work(start);
-        let open = self.is_work_open(start, self.work_is_unsettled(end));
+        let open = self.is_work_open(start, end);
         let doc = &mut self.timeline;
         let entries = &self.history[start..end];
         summary_label(doc, entries, seconds, width, Some(toggle), Some(open));

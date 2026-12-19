@@ -115,14 +115,6 @@ pub enum ToolToggle {
     Output(usize),
 }
 
-impl ToolToggle {
-    pub(super) fn entry(self) -> usize {
-        match self {
-            Self::Work(i) | Self::Group(i) | Self::Input(i) | Self::Output(i) => i,
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct Row {
     pub spans: std::collections::VecDeque<Span>,

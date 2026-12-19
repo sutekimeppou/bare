@@ -38,7 +38,6 @@ impl View {
     fn push_entry(&mut self, entry: Entry) {
         match &entry {
             Entry::User { .. } => {
-                self.pin_visible_work();
                 self.work_started = Some(Instant::now());
                 self.work_seconds = 0;
                 self.persisted = true;
@@ -46,7 +45,6 @@ impl View {
             Entry::Assistant { commentary, .. } => {
                 if !commentary {
                     self.work_started = None;
-                    self.pin_visible_work();
                 }
                 self.draft.clear();
                 self.draft_phase = None;
@@ -69,10 +67,7 @@ impl View {
         if phase.is_none() && !self.draft.is_empty() {
             return;
         }
-        if phase == Some(FinalAnswer) {
-            self.pin_visible_work();
-        }
-        self.rebuild |= self.draft_phase == Some(FinalAnswer);
+        self.rebuild |= phase == Some(FinalAnswer) || self.draft_phase == Some(FinalAnswer);
         self.draft.clear();
         self.draft_phase = phase;
         self.dirty_draft = true;
@@ -118,6 +113,9 @@ impl View {
             self.rebuild = true;
         }
         let was_turn = self.cancel.take().is_some();
+        if was_turn {
+            self.collapse_last_work();
+        }
         let next = self.steering.pending().pop_front();
         if let Some(prompt) = next {
             self.send(prompt)?;
@@ -276,44 +274,36 @@ impl View {
         Ok(())
     }
 
-    fn work_start(&self, index: usize) -> usize {
-        (0..index)
+    fn collapse_last_work(&mut self) {
+        let Some(last) = (0..self.history.len())
             .rev()
-            .take_while(|&i| is_work_start(&self.history, i))
-            .last()
-            .unwrap_or(index)
-    }
-
-    fn pin_visible_work(&mut self) {
-        if self.top.is_some() {
-            for row in self
-                .timeline
-                .rows
-                .iter()
-                .skip(self.scroll)
-                .take(usize::from(self.chat.height))
-            {
-                if let Some((_, toggle @ ToolToggle::Work(start))) =
-                    row.rail_toggle.as_ref().or(row.tool_toggle.as_ref())
-                    && self.is_work_open(*start, true)
-                    && self.work_is_unsettled(work_block_end(&self.history, *start))
-                {
-                    self.expanded_tools.insert(*toggle);
-                }
-            }
+            .take_while(|&i| !matches!(self.history[i], Entry::User { .. }))
+            .find(|&i| is_work_start(&self.history, i))
+        else {
+            return;
+        };
+        let mut start = last;
+        while start > 0 && is_work_start(&self.history, start - 1) {
+            start -= 1;
         }
-        self.rebuild = true;
+        let toggle = if self.has_commentary(start, last + 1) {
+            ToolToggle::Work(start)
+        } else {
+            ToolToggle::Group(start)
+        };
+        self.rebuild |= self.expanded_tools.remove(&toggle);
     }
 
-    pub(super) fn work_is_unsettled(&self, end: usize) -> bool {
-        self.draft_phase != Some(MessagePhase::FinalAnswer)
+    fn work_is_unsettled(&self, end: usize) -> bool {
+        self.work_started.is_some()
+            && self.draft_phase != Some(MessagePhase::FinalAnswer)
             && self.history[end..]
                 .iter()
                 .all(|entry| matches!(entry, Entry::Notice { .. }))
     }
 
-    pub(super) fn is_work_open(&self, start: usize, unsettled: bool) -> bool {
-        if unsettled {
+    pub(super) fn is_work_open(&self, start: usize, end: usize) -> bool {
+        if self.work_is_unsettled(end) {
             !self.collapsed_work.contains(&start)
         } else {
             self.expanded_tools.contains(&ToolToggle::Work(start))
@@ -321,20 +311,14 @@ impl View {
     }
 
     pub(super) fn toggle_tool(&mut self, toggle: ToolToggle) {
-        let index = toggle.entry();
-        let start = self.work_start(index);
-        let live = self.work_is_unsettled(work_block_end(&self.history, start));
-        // Live commentary is open by default. Inspecting a call pins it open after completion.
-        if live && matches!(toggle, ToolToggle::Work(_)) {
+        if let ToolToggle::Work(start) = toggle
+            && self.work_is_unsettled(work_block_end(&self.history, start))
+        {
             if !self.collapsed_work.remove(&start) {
                 self.collapsed_work.insert(start);
-                self.expanded_tools.remove(&toggle);
             }
         } else if !self.expanded_tools.remove(&toggle) {
             self.expanded_tools.insert(toggle);
-            if live {
-                self.expanded_tools.insert(ToolToggle::Work(start));
-            }
         }
         self.rebuild = true;
     }
