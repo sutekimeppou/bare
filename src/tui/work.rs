@@ -20,7 +20,6 @@ impl View {
         let live = self.live_commentary(end);
         while index < end || (live && index == end) {
             let mut segment = self.timeline.rows.len();
-            let mut expanded = false;
             if index < end && is_grouped_activity(&self.history[index]) {
                 let from = index;
                 while index < end && is_grouped_activity(&self.history[index]) {
@@ -33,7 +32,7 @@ impl View {
                     let next = matches!(self.history.get(index), Some(Entry::Assistant { .. }));
                     work_ms(&self.history[from..index + usize::from(next)]) / 1000
                 };
-                expanded = self.draw_tool_stretch(inner(width, 2), from..index, duration, false);
+                self.draw_tool_stretch(inner(width, 2), from..index, duration, false);
             } else {
                 let (text, clipped) = if index == end {
                     preview_draft(&self.draft)
@@ -60,7 +59,7 @@ impl View {
                 }
             }
             branch(&mut self.timeline.rows[segment..], width, Some(toggle));
-            endpoint = (!expanded).then_some(segment);
+            endpoint = Some(segment);
         }
         if let Some(last) = endpoint {
             close_rail(&mut self.timeline.rows[last..], width);
@@ -73,7 +72,7 @@ impl View {
         range: Range<usize>,
         seconds: u64,
         top_level: bool,
-    ) -> bool {
+    ) {
         let document = &mut self.timeline;
         let expanded_tools = &self.expanded_tools;
         let start = range.start;
@@ -99,7 +98,7 @@ impl View {
             top_level.then_some(expanded),
         );
         if !expanded {
-            return false;
+            return;
         }
 
         let inner_width = inner(width, 2);
@@ -146,7 +145,6 @@ impl View {
                 close_rail(&mut document.rows[first..], width);
             }
         }
-        true
     }
 }
 
