@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap as _};
 use serde_json::{Value, json};
 
 use crate::auth::Auth;
-use crate::chat::{MessagePhase, Model, PROMPT_ID, SessionInfo, Usage};
+use crate::chat::{MessagePhase, Model, PROMPT_ID, SessionInfo};
+use crate::provider::{RejectedTranscript, Response};
 use crate::storage::{read_json, write_json};
-pub const PROVIDER: &str = "openai";
 const DEFAULT_MODEL: &str = "gpt-6.2-sol";
 
 const API: &str = "https://api.openai.com/v1";
@@ -36,26 +36,14 @@ pub fn default_model(models: &[Model]) -> String {
         .to_owned()
 }
 
-pub struct Response {
-    pub final_started: Option<Instant>,
-    pub items: Vec<Value>,
-    pub usage: Option<Usage>,
-    pub tier: Option<String>,
-}
+const STREAM_RETRIES: [(u64, &str); 3] = [
+    (2, "Retrying (1/3)"),
+    (4, "Retrying (2/3)"),
+    (8, "Retrying (3/3)"),
+];
 
 #[derive(Debug)]
-pub struct RejectedTranscript;
-
-impl std::fmt::Display for RejectedTranscript {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Responses rejected the request")
-    }
-}
-
-impl std::error::Error for RejectedTranscript {}
-
-#[derive(Debug)]
-pub struct InterruptedStream;
+struct InterruptedStream;
 
 impl std::fmt::Display for InterruptedStream {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -187,35 +175,7 @@ impl OpenAi {
                 "type": "namespace",
                 "name": "bare",
                 "description": "Run code in the local workspace.",
-                "tools": [{
-                    "type": "function",
-                    "name": "python",
-                    "description": format!("Run Python in a fresh process, in the foreground by default. `background: true` starts it in the background and wakes you automatically when it finishes. Scripts support top-level `await` and can use `asyncio` to run tasks concurrently within a single tool call. `bash(command, cwd=None)` returns shell output in `.stdout`. Python helpers such as `bash` and `mcp.call` are synchronous; use `asyncio.to_thread` to run blocking helpers concurrently. Attach images with `image(path)`. `prelude` is a private `pathlib.Path` to session Python source (64 KiB UTF-8) run before each call in the same globals. Startup errors print a traceback but the call still runs. `store(key, value)` and `load(key)` keep JSON values across calls in this session. Limits in UTF-8 bytes: {} per serialized value, {} total including keys. Delete with `store(key, None)`. To install a third-party package, run `bare python add <package>`.", crate::runtime::STORE_VALUE_LIMIT, crate::runtime::STORE_TOTAL_LIMIT),
-                    "strict": false,
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "code": {"type": "string"},
-                            "background": {"type": "boolean", "default": false}
-                        },
-                        "required": ["code"],
-                        "additionalProperties": false
-                    }
-                }, {
-                    "type": "function",
-                    "name": "wait",
-                    "description": "Wait for a background execution and collect its remaining output. Set `terminate: true` to stop it and its subprocesses.",
-                    "strict": false,
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "integer"},
-                            "terminate": {"type": "boolean"}
-                        },
-                        "required": ["id"],
-                        "additionalProperties": false
-                    }
-                }]
+                "tools": crate::provider::tools()
             }],
         });
 
@@ -244,6 +204,35 @@ impl OpenAi {
     }
 
     pub(crate) async fn respond(
+        &self,
+        session: &SessionInfo,
+        settings: &ModelSettings,
+        prompt: &str,
+        items: &[Value],
+        first_token: &mut Option<Instant>,
+        mut delta: impl FnMut(Event),
+    ) -> Result<Response> {
+        let mut retries = STREAM_RETRIES.into_iter();
+        loop {
+            let result = self
+                .stream(session, settings, prompt, items, first_token, &mut delta)
+                .await;
+            if result
+                .as_ref()
+                .is_err_and(anyhow::Error::is::<InterruptedStream>)
+                && let Some((delay, status)) = retries.next()
+            {
+                delta(Event::ClearDraft);
+                delta(Event::Status(Some(status)));
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                delta(Event::Status(Some("Waiting")));
+            } else {
+                return result;
+            }
+        }
+    }
+
+    async fn stream(
         &self,
         session: &SessionInfo,
         settings: &ModelSettings,
@@ -370,7 +359,7 @@ impl Serialize for InputItem<'_> {
         let mut map = serializer.serialize_map(None)?;
         for (key, value) in object {
             // Stored item IDs aren't usable with store: false. Prompt IDs are local metadata.
-            if !matches!(key.as_str(), "id" | PROMPT_ID) {
+            if !matches!(key.as_str(), "id" | PROMPT_ID | "is_error") {
                 map.serialize_entry(key, value)?;
             }
         }

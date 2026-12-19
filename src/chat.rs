@@ -64,7 +64,7 @@ pub enum MessagePhase {
     FinalAnswer,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Model {
     #[serde(alias = "id")]
     pub slug: String,
@@ -73,7 +73,7 @@ pub struct Model {
     pub visibility: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum ReasoningLevel {
     Name(String),

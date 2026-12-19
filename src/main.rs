@@ -3,12 +3,14 @@ mod app;
 mod auth;
 mod bridge;
 mod chat;
+mod claude;
 mod commands;
 mod config;
 mod decisions;
 mod mcp;
 mod openai;
 mod process;
+mod provider;
 mod resources;
 mod runtime;
 mod session;
@@ -47,6 +49,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(hide = true)]
+    ToolInventory,
     /// Connect your `ChatGPT` subscription in a browser.
     Login,
     /// List the models available on your subscription.
@@ -64,6 +68,9 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if matches!(args.command, Some(Command::ToolInventory)) {
+        return claude::inventory();
+    }
     let custom_home = args.home.is_some();
     let root = bare_home(args.home)?;
 
@@ -95,24 +102,22 @@ async fn main() -> Result<()> {
             .await;
     }
 
-    let openai = OpenAi::new(&root)?;
-    match args.command {
-        Some(Command::Login) => return openai.login().await,
-        Some(Command::Models) => {
-            for model in openai.models().await? {
-                println!("{}", model.slug);
-            }
-            return Ok(());
+    if matches!(args.command, Some(Command::Login)) {
+        return OpenAi::new(&root)?.login().await;
+    }
+    let providers = provider::Providers::new(&root, &config)?;
+    if matches!(args.command, Some(Command::Models)) {
+        for model in providers.models(&std::env::current_dir()?).await? {
+            println!("{}", model.slug);
         }
-        Some(Command::Sessions | Command::Mcp(_) | Command::Python(_)) => unreachable!(),
-        None => {}
+        return Ok(());
     }
 
     ensure!(
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
         "Bare needs an interactive terminal."
     );
-    if let Some(id) = app::run(openai, root.clone(), args.resume, args.model, config).await?
+    if let Some(id) = app::run(providers, root.clone(), args.resume, args.model, config).await?
         && Some(id) != args.resume
     {
         let mut command = format!("bare --resume {id}");

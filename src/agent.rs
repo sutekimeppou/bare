@@ -4,7 +4,7 @@ use futures_util::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -18,19 +18,13 @@ use crate::chat::{Entry, Prompt, SessionUsage, TranscriptEdit};
 use crate::config::{self, Config, ModelSettings};
 use crate::decisions::Decisions;
 use crate::mcp::{self, AuthAction, Mcp};
-use crate::openai::{InterruptedStream, OpenAi, RejectedTranscript, Response};
+use crate::provider::{Providers, RejectedTranscript, Response};
 use crate::resources::Resources;
 use crate::runtime::attachments;
 use crate::session::{ModelContext, Session};
 use crate::timestamp_ms;
 
 type Login = (String, tokio_util::task::AbortOnDropHandle<Result<bool>>);
-
-const STREAM_RETRIES: [(u64, &str); 3] = [
-    (2, "Retrying (1/3)"),
-    (4, "Retrying (2/3)"),
-    (8, "Retrying (3/3)"),
-];
 
 mod jobs;
 
@@ -88,7 +82,7 @@ impl Chat {
 }
 
 pub struct Agent {
-    openai: Arc<OpenAi>,
+    providers: Arc<Providers>,
     root: PathBuf,
     config: Config,
     chat: Chat,
@@ -101,7 +95,7 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(
-        openai: Arc<OpenAi>,
+        providers: Arc<Providers>,
         root: PathBuf,
         session: Session,
         mut config: Config,
@@ -125,7 +119,7 @@ impl Agent {
         )?;
         Ok((
             Self {
-                openai,
+                providers,
                 root,
                 config,
                 chat,
@@ -441,8 +435,8 @@ impl Agent {
         let session = if let Some(id) = id {
             Session::open(&self.root, id, None)?
         } else {
-            let (models, _) = self.openai.cached_models();
-            let model = crate::openai::default_model(&models);
+            let (models, _) = self.providers.cached_models();
+            let model = self.providers.default_model(&models);
             Session::create(&self.root, self.chat.session.info.cwd.clone(), model)
         };
         let (chat, view) = Chat::open(&self.root, &self.config, session)?;
@@ -576,21 +570,29 @@ impl Agent {
             for call in calls {
                 let id = call["call_id"]
                     .as_str()
-                    .context("OpenAI returned a tool call without an ID")?;
+                    .context("Model returned a tool call without an ID")?;
                 let result = self
                     .run_tool(call, cancel, steering, &mut work_since)
                     .await?;
                 let context = input_tokens.map(|input| {
                     context_status(
                         input,
-                        self.openai.context_window(&self.chat.session.info.model),
+                        self.providers.context_window(&self.chat.session.info.model),
                     )
                 });
-                results.push(json!({
+                let mut output = json!({
                     "type": "function_call_output",
                     "call_id": id,
                     "output": result.output(context.as_deref()),
-                }));
+                });
+                if result
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, crate::chat::Action::Failure))
+                {
+                    output["is_error"] = Value::Bool(true);
+                }
+                results.push(output);
             }
             // Adopt edits made while Python ran before appending this turn's calls and results.
             self.reload()?;
@@ -666,30 +668,9 @@ impl Agent {
         items: &[Value],
         first_token: &mut Option<Instant>,
     ) -> Result<Response> {
-        // Stay inside this request so completed tool calls aren't replayed.
-        for (delay_secs, status) in STREAM_RETRIES {
-            match self.stream_response(items, first_token).await {
-                Err(error) if error.is::<InterruptedStream>() => {
-                    self.emit(Event::ClearDraft);
-                    self.emit(Event::Status(Some(status)));
-                    tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-                    self.emit(Event::Status(Some("Waiting")));
-                }
-                result => return result,
-            }
-        }
-
-        self.stream_response(items, first_token).await
-    }
-
-    async fn stream_response(
-        &self,
-        items: &[Value],
-        first_token: &mut Option<Instant>,
-    ) -> Result<Response> {
         let prompt = self.instructions();
         let mut activity = "Waiting";
-        self.openai
+        self.providers
             .respond(
                 &self.chat.session.info,
                 &self.chat.settings,

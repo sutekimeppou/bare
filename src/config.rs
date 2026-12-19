@@ -1,6 +1,6 @@
 use crate::chat::SessionInfo;
 use crate::mcp::McpServer;
-use crate::openai::PROVIDER;
+use crate::provider::Provider;
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -27,6 +27,7 @@ pub struct ModelSettings {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub providers: Option<Vec<Provider>>,
     #[serde(default)]
     pub model_settings: BTreeMap<String, ModelSettings>,
     #[serde(default)]
@@ -129,7 +130,11 @@ fn model_settings(config: &Config, provider: &str, model: &str) -> ModelSettings
 }
 #[must_use]
 pub fn settings(info: &SessionInfo, config: &Config) -> ModelSettings {
-    let mut settings = model_settings(config, PROVIDER, &info.model);
+    let (provider, model) = info
+        .model
+        .split_once('/')
+        .unwrap_or(("openai", &info.model));
+    let mut settings = model_settings(config, provider, model);
     if let Some(effort) = info.effort_overrides.get(&info.model) {
         settings.reasoning_effort = (effort != "auto").then(|| effort.clone());
     }

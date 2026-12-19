@@ -5,7 +5,7 @@ use crate::{
     },
     config::Config,
     mcp::{self, AuthAction, McpServerView},
-    openai::{self, OpenAi},
+    provider::Providers,
     session::Session,
     tui,
 };
@@ -124,30 +124,31 @@ pub enum Outcome {
 }
 
 pub async fn run(
-    openai: OpenAi,
+    providers: Providers,
     root: PathBuf,
     resume: Option<Uuid>,
     model: Option<String>,
     config: Config,
 ) -> Result<Option<Uuid>> {
-    openai.auth.check()?;
-    let (models, catalog_fresh) = openai.cached_models();
+    let (models, catalog_fresh) = providers.cached_models();
 
     let session = if let Some(id) = resume {
         Session::open(&root, id, model)?
     } else {
-        let model = model.unwrap_or_else(|| openai::default_model(&models));
+        let model = model.unwrap_or_else(|| providers.default_model(&models));
         Session::create(&root, std::env::current_dir()?, model)
     };
     let (commands, command_rx) = mpsc::unbounded_channel();
     let (event_tx, events) = mpsc::unbounded_channel();
-    let openai = Arc::new(openai);
+    let cwd = session.info.cwd.clone();
+    let providers = Arc::new(providers);
     let local_events = event_tx.downgrade();
     let refresh_events = local_events.clone();
-    let (agent, chat) = agent::Agent::new(openai.clone(), root.clone(), session, config, event_tx)?;
+    let (agent, chat) =
+        agent::Agent::new(providers.clone(), root.clone(), session, config, event_tx)?;
     let catalog_refresh = (!catalog_fresh).then(|| {
         tokio::spawn(async move {
-            if let Ok(models) = openai.models().await
+            if let Ok(models) = providers.models(&cwd).await
                 && let Some(events) = refresh_events.upgrade()
             {
                 let _ = events.send(Event::Models(models));
