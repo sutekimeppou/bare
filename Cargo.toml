@@ -3,27 +3,17 @@ name = "bare"
 version = "0.1.0"
 edition = "2024"
 
-[workspace]
-members = ["crates/*"]
-resolver = "3"
-
-[workspace.lints.clippy]
+[lints.clippy]
 pedantic = { level = "deny", priority = -1 }
 unwrap_used = "deny"
 await_holding_lock = "deny"
 large_futures = "deny"
 allow_attributes = "deny"
 
-[workspace.dependencies]
-bare-proto = { path = "crates/bare-proto" }
-bare-auth = { path = "crates/bare-auth" }
-bare-mcp = { path = "crates/bare-mcp" }
-bare-runtime = { path = "crates/bare-runtime" }
-bare-core = { path = "crates/bare-core" }
-bare-tui = { path = "crates/bare-tui" }
+[dependencies]
 anyhow = "1"
 async-trait = "0.1"
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 crossterm = { version = "0.29", features = ["event-stream", "osc52"] }
@@ -37,42 +27,23 @@ jsonwebtoken = { version = "10", default-features = false, features = ["rust_cry
 open = "5"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
-ratatui-textarea = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls", "stream"] }
 rmcp = { version = "3.12", default-features = false, features = ["auth", "client", "reqwest", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
 tar = { version = "0.4", default-features = false }
 serde_yaml_ng = "0.10"
 tempfile = "3"
-terminput = "0.5.16"
-terminput-crossterm = "0.4.12"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 shlex = "1"
-tree-sitter = "0.25"
-tree-sitter-bash = "0.25"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2"
 url = "2"
-
-[lints]
-workspace = true
-
-[dependencies]
-anyhow.workspace = true
-bare-core.workspace = true
-bare-mcp.workspace = true
-bare-runtime.workspace = true
-bare-tui.workspace = true
-clap.workspace = true
-shlex.workspace = true
-tokio.workspace = true
-uuid.workspace = true
 
 [profile.release]
 lto = "thin"

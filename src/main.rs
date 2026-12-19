@@ -1,7 +1,22 @@
-use bare_core::{config, openai::OpenAi, session::Session};
-use bare_mcp as mcp;
-use bare_runtime as runner;
-use bare_tui as tui;
+mod agent;
+mod app;
+mod auth;
+mod bridge;
+mod chat;
+mod commands;
+mod config;
+mod decisions;
+mod mcp;
+mod openai;
+mod process;
+mod resources;
+mod runtime;
+mod session;
+mod storage;
+mod tui;
+
+use openai::OpenAi;
+use session::Session;
 use std::io::IsTerminal as _;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::PathBuf;
@@ -43,7 +58,7 @@ enum Command {
     Mcp(mcp::Cli),
     /// Manage packages for Bare's Python tool.
     #[command(subcommand)]
-    Python(runner::PythonCli),
+    Python(runtime::PythonCli),
 }
 
 #[tokio::main]
@@ -71,7 +86,7 @@ async fn main() -> Result<()> {
         .as_ref()
         .and_then(|p| p.api_key_env.as_deref());
     if let Some(Command::Python(command)) = args.command {
-        return runner::python_cli(&root, command, key_env).await;
+        return runtime::python_cli(&root, command, key_env).await;
     }
 
     if let Some(Command::Mcp(command)) = args.command {
@@ -97,11 +112,7 @@ async fn main() -> Result<()> {
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
         "Bare needs an interactive terminal."
     );
-    let app = bare_core::start(openai, root.clone(), args.resume, args.model, config)?;
-    let view = tui::View::new(app.chat, root.clone(), app.models, app.commands);
-    let result = tui::run(view, app.events).await;
-    app.worker.await.context("The agent stopped unexpectedly")?;
-    if let Some(id) = result?
+    if let Some(id) = app::run(openai, root.clone(), args.resume, args.model, config).await?
         && Some(id) != args.resume
     {
         let mut command = format!("bare --resume {id}");
@@ -126,4 +137,27 @@ fn bare_home(home: Option<PathBuf>) -> Result<PathBuf> {
         .mode(0o700)
         .create(&dir)?;
     Ok(dir.canonicalize()?)
+}
+
+fn now() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+fn timestamp_ms() -> u64 {
+    now().as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+fn recover<T>(result: std::sync::LockResult<T>) -> T {
+    result.unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn expand_home(value: &str) -> PathBuf {
+    if let Some(path) = value.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(path);
+    }
+    PathBuf::from(value)
 }

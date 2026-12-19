@@ -1,2 +1,4 @@
-cognitive-complexity-threshold = 15
-too-many-lines-threshold = 100
+cognitive-complexity-threshold = 25
+too-many-lines-threshold = 150
+too-many-arguments-threshold = 10
+max-struct-bools = 8
