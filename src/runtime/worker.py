@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import traceback
 from threading import Lock
 from pathlib import Path
 
@@ -21,6 +22,8 @@ SPILL_LIMIT = 32 * 1024 * 1024
 spill_bytes = 0
 spill_lock = Lock()
 artifacts = Path(sys.argv[1])
+prelude = artifacts / "prelude.py"
+prelude_path = os.path.realpath(prelude)
 image_count = 0
 staged_image_bytes = 0
 image_lock = Lock()
@@ -121,7 +124,7 @@ def audit(event, args):
     frame = sys._getframe(1)
     # Python 3.13 uses up to three pathlib frames before the script.
     for _ in range(4):
-        if frame.f_code.co_filename == "<bare>":
+        if frame.f_code.co_filename in ("<bare>", "<prelude>"):
             break
         if not frame.f_back or not str(frame.f_globals.get("__name__")).startswith("pathlib"):
             return
@@ -135,7 +138,9 @@ def audit(event, args):
         write = flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)
     if isinstance(path, (str, bytes)):
         try:
-            file_ops.add(("write" if write else "read", os.path.abspath(os.fsdecode(path))))
+            path = os.path.abspath(os.fsdecode(path))
+            if os.path.realpath(path) != prelude_path:
+                file_ops.add(("write" if write else "read", path))
         except OSError:
             pass
 
@@ -309,19 +314,25 @@ sys.path.insert(0, str(Path.cwd()))
 script = compile(source, "<bare>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
 sys.addaudithook(audit)
 atexit.register(save_activity)
-pending = eval(
-    script,
-    {
-        "__name__": "__main__",
-        "bash": bash,
-        "print": show,
-        "transcript": transcript,
-        "image": image,
-        "mcp": Mcp(),
-        **({"classify": classify} if has_decisions else {}),
-        "store": store,
-        "load": load,
-    },
-)
+namespace = {
+    "__name__": "__main__",
+    "bash": bash,
+    "print": show,
+    "transcript": transcript,
+    "prelude": prelude,
+    "image": image,
+    "mcp": Mcp(),
+    **({"classify": classify} if has_decisions else {}),
+    "store": store,
+    "load": load,
+}
+try:
+    if startup := prelude.read_text(encoding="utf-8"):
+        exec(compile(startup, "<prelude>", "exec"), namespace)
+except (Exception, SystemExit):
+    traceback.print_exc()
+namespace["prelude"] = prelude
+
+pending = eval(script, namespace)
 if pending is not None:
     asyncio.run(pending)

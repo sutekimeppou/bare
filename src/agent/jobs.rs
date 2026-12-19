@@ -90,6 +90,7 @@ impl Agent {
             code: code.clone(),
             capture: capture.clone(),
             python_store: self.chat.session.store().map(str::to_owned),
+            prelude: self.chat.session.prelude().to_owned(),
             output_dir: self.chat.output_dir.path().to_owned(),
             cwd: self.chat.session.info.cwd.clone(),
             root: self.root.clone(),
@@ -187,7 +188,7 @@ impl Agent {
         }
         let observed = observing.filter(|(target, _)| *target == id);
         let elapsed = observed.map(|(_, since)| take_work_time(since, Instant::now()));
-        // Commit the store on completion, not when the model eventually calls wait.
+        // Commit Python state on completion, not when the model eventually calls wait.
         let mut result = self.activity(Some(job.code), result, elapsed.unwrap_or_default())?;
         if job.background {
             result.summary = format!("Execution #{id} finished: {}", result.summary);
@@ -230,9 +231,9 @@ impl Agent {
         mut result: ToolResult,
         work_ms: u64,
     ) -> Result<ToolResult> {
-        let snapshot = if let Some(delta) = result.python_store.take() {
+        let store = if let Some(delta) = result.python_store.take() {
             match crate::runtime::merge_store(self.chat.session.store(), &delta) {
-                Ok(store) => Some(self.chat.session.save_store(store)?),
+                Ok(store) => Some(store),
                 Err(error) => {
                     write!(result.detail, "\nStore changes rejected: {error:#}")?;
                     None
@@ -241,6 +242,17 @@ impl Agent {
         } else {
             None
         };
+        let prelude = match result.prelude.take() {
+            Some(edit) if edit.original == self.chat.session.prelude() => Some(edit.updated),
+            Some(_) => {
+                result
+                    .detail
+                    .push_str("\nPrelude edit rejected: prelude changed while Python was running.");
+                None
+            }
+            None => None,
+        };
+        let snapshot = self.chat.session.save_snapshot(store, prelude)?;
         self.record(Entry::Activity {
             snapshot,
             shell_count: result.shell_count.take(),

@@ -5,6 +5,7 @@ pub mod attachments;
 mod python;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use crate::runtime::attachments::{MAX_SOURCE_BYTES, data_url, read_file};
 pub use self::python::{Cli as PythonCli, cli as python_cli};
 
 const WORKER: &str = include_str!("worker.py");
+const PRELUDE_LIMIT: usize = 64 * 1024;
 const OUTPUT_LIMIT: usize = 24 * 1024;
 const IMAGE_STAGING_LIMIT: usize = 72 * 1024 * 1024;
 const ENCODED_IMAGE_LIMIT: usize = 16 * 1024 * 1024;
@@ -29,6 +31,12 @@ pub const STORE_VALUE_LIMIT: usize = 256 * 1024;
 pub const STORE_TOTAL_LIMIT: usize = 1024 * 1024;
 // Allow JSON escaping and object syntax in the delta.
 const STORE_SNAPSHOT_LIMIT: usize = STORE_TOTAL_LIMIT * 6 + 2;
+
+pub struct PreludeEdit {
+    pub original: String,
+    pub updated: String,
+}
+
 #[derive(Default)]
 pub struct ToolResult {
     pub summary: String,
@@ -38,6 +46,7 @@ pub struct ToolResult {
     pub images: Vec<String>,
     pub mcp_calls: BTreeMap<String, usize>,
     pub python_store: Option<String>,
+    pub prelude: Option<PreludeEdit>,
 }
 
 impl ToolResult {
@@ -83,6 +92,7 @@ pub struct Execution {
     pub code: String,
     pub capture: Arc<Capture>,
     pub output_dir: PathBuf,
+    pub prelude: String,
     pub python_store: Option<String>,
 }
 
@@ -102,6 +112,8 @@ impl Execution {
         };
 
         let artifacts = tempfile::tempdir()?;
+        let prelude_path = artifacts.path().join("prelude.py");
+        tokio::fs::write(&prelude_path, &self.prelude).await?;
         if let Some(snapshot) = self.python_store {
             tokio::fs::write(artifacts.path().join("store-input.json"), snapshot).await?;
         }
@@ -168,10 +180,32 @@ impl Execution {
             append_line(&mut detail, &format!("Python exited with {status}."));
         }
 
-        let python_store = if interrupted.is_none() && status.success() {
-            read_store(artifacts.path()).await?
+        let (python_store, prelude) = if interrupted.is_none() && status.success() {
+            let edit = match read_snapshot(&prelude_path, PRELUDE_LIMIT)
+                .await
+                .context("Expected a regular UTF-8 file up to 64 KiB")
+                .and_then(|text| {
+                    text.context("Missing Python prelude; write an empty string to clear it")
+                }) {
+                Ok(updated) if updated != self.prelude => Some(PreludeEdit {
+                    original: self.prelude,
+                    updated,
+                }),
+                Ok(_) => None,
+                Err(error) => {
+                    write!(detail, "\nPrelude edit rejected: {error:#}")?;
+                    None
+                }
+            };
+            let store = read_snapshot(
+                &artifacts.path().join("store-output.json"),
+                STORE_SNAPSHOT_LIMIT,
+            )
+            .await
+            .context("Invalid Python store output")?;
+            (store, edit)
         } else {
-            None
+            (None, None)
         };
 
         let (commands, images, mut actions) =
@@ -194,6 +228,7 @@ impl Execution {
             shell_count: (interrupted.is_none() && status.success()).then_some(commands),
             mcp_calls: BTreeMap::new(),
             python_store,
+            prelude,
         })
     }
 }
@@ -224,30 +259,22 @@ async fn collect_artifacts(
 
     Ok((commands, images, actions))
 }
-async fn read_store(dir: &Path) -> Result<Option<String>> {
-    let path = dir.join("store-output.json");
-    let metadata = match tokio::fs::symlink_metadata(&path).await {
+
+async fn read_snapshot(path: &Path, limit: usize) -> Result<Option<String>> {
+    let metadata = match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    ensure!(
-        metadata.is_file(),
-        "Python store output must be a regular file"
-    );
-
-    let mut snapshot = String::new();
+    ensure!(metadata.is_file(), "Expected a regular file");
+    let mut snapshot = Vec::new();
     tokio::fs::File::open(path)
         .await?
-        .take(STORE_SNAPSHOT_LIMIT as u64 + 1)
-        .read_to_string(&mut snapshot)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut snapshot)
         .await?;
-    ensure!(
-        snapshot.len() <= STORE_SNAPSHOT_LIMIT,
-        "Python store snapshot exceeded its size limit"
-    );
-
-    Ok(Some(snapshot))
+    ensure!(snapshot.len() <= limit, "Snapshot exceeded its size limit");
+    Ok(Some(String::from_utf8(snapshot)?))
 }
 
 pub fn merge_store(current: Option<&str>, changes: &str) -> Result<String> {

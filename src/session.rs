@@ -24,12 +24,20 @@ enum Record {
     Metric(Metric),
 }
 
+// Store-only snapshots retain the original store.json representation.
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(untagged)]
+enum PythonSnapshot {
+    Store(String),
+    WithPrelude { store: String, prelude: String },
+}
+
 pub struct Session {
     pub info: SessionInfo,
     dir: PathBuf,
     // Rewinds append records too, so the byte offset identifies this tab's immutable prefix.
     journal_bytes: u64,
-    snapshots: BTreeMap<Uuid, String>,
+    snapshots: BTreeMap<Uuid, PythonSnapshot>,
     checkpoints: HashSet<Uuid>,
     latest: Option<Uuid>,
     // Offset of an unterminated final record, or EOF if it parsed successfully.
@@ -306,7 +314,18 @@ impl Session {
     }
 
     pub fn store(&self) -> Option<&str> {
-        self.latest.map(|id| self.snapshots[&id].as_str())
+        self.latest.map(|id| match &self.snapshots[&id] {
+            PythonSnapshot::Store(store) | PythonSnapshot::WithPrelude { store, .. } => {
+                store.as_str()
+            }
+        })
+    }
+
+    pub fn prelude(&self) -> &str {
+        match self.latest.map(|id| &self.snapshots[&id]) {
+            Some(PythonSnapshot::WithPrelude { prelude, .. }) => prelude,
+            _ => "",
+        }
     }
 
     fn track_snapshot(&mut self, entry: &Entry) {
@@ -336,11 +355,25 @@ impl Session {
         Ok((entries, usage))
     }
 
-    pub(crate) fn save_store(&mut self, value: String) -> Result<Uuid> {
+    pub(crate) fn save_snapshot(
+        &mut self,
+        store: Option<String>,
+        prelude: Option<String>,
+    ) -> Result<Option<Uuid>> {
+        if store.is_none() && prelude.is_none() {
+            return Ok(None);
+        }
+        let store = store.unwrap_or_else(|| self.store().unwrap_or("{}").to_owned());
+        let prelude = prelude.unwrap_or_else(|| self.prelude().to_owned());
+        let value = if prelude.is_empty() {
+            PythonSnapshot::Store(store)
+        } else {
+            PythonSnapshot::WithPrelude { store, prelude }
+        };
         if let Some(id) = self.latest
             && self.snapshots[&id] == value
         {
-            return Ok(id);
+            return Ok(Some(id));
         }
         let id = Uuid::new_v4();
         // Retain the previous state until its replacement is journaled.
@@ -348,7 +381,7 @@ impl Session {
             .retain(|key, _| Some(*key) == self.latest || self.checkpoints.contains(key));
         self.snapshots.insert(id, value);
         write_json(&self.dir.join("store.json"), &self.snapshots)?;
-        Ok(id)
+        Ok(Some(id))
     }
 
     pub(crate) fn images(&self, images: &[SavedImage]) -> Result<Vec<Image>> {
