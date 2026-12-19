@@ -45,6 +45,7 @@ impl Header {
 struct Region {
     chat: Rect,
     header: Header,
+    scrollbar: bool,
     position: i64,
     row: usize,
 }
@@ -55,6 +56,9 @@ impl Region {
         if self.header.fixed() {
             area.y += 1;
             area.height -= 1;
+        }
+        if self.scrollbar && area.width > 1 {
+            area.width -= 1;
         }
         area
     }
@@ -102,6 +106,7 @@ pub struct FrameStep {
     pub top: usize,
     pub area: Rect,
     pub header: Header,
+    pub scrollbar: bool,
 }
 
 impl FrameStep {
@@ -290,7 +295,7 @@ impl SmoothScroll {
     pub fn prepare(
         &mut self,
         output: &mut impl Write,
-        chat: Option<Rect>,
+        chat: Option<(Rect, bool)>,
         target: usize,
         max_row: usize,
         header_at: impl FnOnce(usize) -> Header,
@@ -298,8 +303,8 @@ impl SmoothScroll {
     ) -> io::Result<(usize, usize, Option<RetainedRow>)> {
         let height = self.cell_height;
         let aligned = (i64::try_from(target).unwrap_or(i64::MAX)).saturating_mul(height);
-        let Some(chat) =
-            chat.filter(|area| !area.is_empty() && height > 0 && aligned <= i64::from(i32::MAX))
+        let Some((chat, scrollbar)) =
+            chat.filter(|(area, _)| !area.is_empty() && height > 0 && aligned <= i64::from(i32::MAX))
         else {
             self.remove(output)?;
             return Ok((target, target, None));
@@ -328,6 +333,7 @@ impl SmoothScroll {
             self.region = Some(Region {
                 chat,
                 header: Header::None,
+                scrollbar: false,
                 position: aligned,
                 row: target,
             });
@@ -336,8 +342,9 @@ impl SmoothScroll {
         let region = self.region.as_mut().expect("prepared scroll region");
         let top = region.top(height);
         let header = header_at(top);
-        let redefine = restart || region.header != header;
+        let redefine = restart || region.header != header || region.scrollbar != scrollbar;
         region.header = header;
+        region.scrollbar = scrollbar;
         let area = region.area();
         let grid_position = i64::try_from(region.row).unwrap_or(i64::MAX) * height;
         if redefine {
@@ -438,6 +445,7 @@ impl SmoothScroll {
             top: region.top(height),
             area: region.area(),
             header: region.header,
+            scrollbar: region.scrollbar,
         };
         self.finish_animation();
         Some(step)

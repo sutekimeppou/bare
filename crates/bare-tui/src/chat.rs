@@ -124,6 +124,7 @@ impl View {
         self.drag = None;
         self.selecting = false;
         self.pressed_tool = None;
+        self.scrollbar.clear();
         self.status = Status::Working(Some("Rewinding"));
         Ok(())
     }

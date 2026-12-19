@@ -8,6 +8,7 @@ mod input;
 mod markdown;
 mod picker;
 mod screen;
+mod scrollbar;
 mod smooth_scroll;
 mod status;
 mod timeline;
@@ -48,6 +49,7 @@ use self::composer::Composer;
 use self::highlight::Highlighter;
 use self::input::{Input, InputEvent, KittyInput};
 use self::screen::{Links, Screen, paint_retained_row};
+use self::scrollbar::{Geometry as ScrollbarGeometry, HoverChange, Press as ScrollbarPress, Scrollbar};
 use self::smooth_scroll::{FRAME_INTERVAL, SmoothScroll};
 use self::status::Status;
 use self::timeline::{Link, Row, Timeline, ToolToggle, clean, decoration};
@@ -280,6 +282,7 @@ pub struct View {
     visible_top: usize,
     max_scroll: usize,
     page: usize,
+    scrollbar: Scrollbar,
 }
 
 fn copy_to_clipboard(text: &str) -> String {

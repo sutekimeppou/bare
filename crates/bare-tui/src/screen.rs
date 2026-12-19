@@ -149,17 +149,47 @@ impl Screen {
         Ok(())
     }
 
+    pub fn redraw_column(
+        &mut self,
+        area: Rect,
+        render: impl FnOnce(&mut Buffer),
+    ) -> io::Result<()> {
+        let Some((previous, next)) = self.prepare_column(area, render) else {
+            return Ok(());
+        };
+        let mut changes = previous.diff_iter(&next).peekable();
+        if changes.peek().is_none() {
+            return Ok(());
+        }
+
+        queue!(self.backend(), BeginSynchronizedUpdate)?;
+        let drawn = (|| {
+            let links = vec![None; next.content.len()];
+            draw_cells(self.backend(), area, &links, changes)?;
+            if let Some(cursor) = self.cursor {
+                queue!(self.backend(), MoveTo(cursor.x, cursor.y))?;
+            }
+            Ok(())
+        })();
+        let finished = execute!(self.backend(), EndSynchronizedUpdate);
+        drawn.and(finished)?;
+        self.store_column(area, next);
+        Ok(())
+    }
+
     pub fn scroll(
         &mut self,
         chat: Rect,
-        previous_row: usize,
-        row: usize,
+        (previous_row, row): (usize, usize),
         command: impl FnOnce(&mut Backend) -> io::Result<()>,
         draw_rows: impl FnOnce(&mut Buffer, &mut Links, Rect, usize),
+        column: Option<Rect>,
+        draw_column: impl FnOnce(&mut Buffer),
     ) -> io::Result<()> {
         queue!(self.backend(), BeginSynchronizedUpdate)?;
         let drawn = (|| {
             command(self.backend())?;
+            let mut moved_cursor = false;
             if row != previous_row {
                 let rows = previous_row.abs_diff(row).min(usize::from(chat.height));
                 let height = super::cell(rows);
@@ -176,14 +206,65 @@ impl Screen {
                 let mut links = vec![None; incoming.content.len()];
                 draw_rows(&mut incoming, &mut links, edge, first_row);
                 self.replace_rows(chat, incoming, links, row > previous_row)?;
-                if let Some(cursor) = self.cursor {
-                    queue!(self.backend(), MoveTo(cursor.x, cursor.y))?;
-                }
+                moved_cursor = true;
+            }
+            if let Some(area) = column {
+                moved_cursor |= self.paint_column(area, draw_column)?;
+            }
+            if moved_cursor && let Some(cursor) = self.cursor {
+                queue!(self.backend(), MoveTo(cursor.x, cursor.y))?;
             }
             Ok(())
         })();
         let finished = execute!(self.backend(), EndSynchronizedUpdate);
         drawn.and(finished)
+    }
+
+    fn prepare_column(
+        &self,
+        area: Rect,
+        render: impl FnOnce(&mut Buffer),
+    ) -> Option<(Buffer, Buffer)> {
+        debug_assert_eq!(area.width, 1);
+        if area.is_empty()
+            || area.right() > self.displayed.area.right()
+            || area.bottom() > self.displayed.area.bottom()
+        {
+            return None;
+        }
+        let mut previous = Buffer::empty(area);
+        for y in area.top()..area.bottom() {
+            previous[(area.x, y)] = self.displayed[(area.x, y)].clone();
+        }
+        let mut next = previous.clone();
+        render(&mut next);
+        Some((previous, next))
+    }
+
+    fn paint_column(
+        &mut self,
+        area: Rect,
+        render: impl FnOnce(&mut Buffer),
+    ) -> io::Result<bool> {
+        let Some((previous, next)) = self.prepare_column(area, render) else {
+            return Ok(false);
+        };
+        let mut changes = previous.diff_iter(&next).peekable();
+        if changes.peek().is_none() {
+            return Ok(false);
+        }
+        let links = vec![None; next.content.len()];
+        draw_cells(self.backend(), area, &links, changes)?;
+        self.store_column(area, next);
+        Ok(true)
+    }
+
+    fn store_column(&mut self, area: Rect, mut next: Buffer) {
+        for y in area.top()..area.bottom() {
+            let index = self.displayed.index_of(area.x, y);
+            mem::swap(&mut self.displayed[(area.x, y)], &mut next[(area.x, y)]);
+            self.displayed_links[index] = None;
+        }
     }
 
     fn replace_rows(
@@ -195,11 +276,10 @@ impl Screen {
     ) -> io::Result<()> {
         let edge = incoming.area;
         let rows = usize::from(edge.height);
-        // The chat fills the screen width, so erasing to EOL is safe and
-        // its cells form a contiguous slice in the cached screen.
         debug_assert_eq!(chat.x, self.displayed.area.x);
-        debug_assert_eq!(chat.width, self.displayed.area.width);
+        debug_assert!(chat.right() <= self.displayed.area.right());
         let width = usize::from(chat.width);
+        let full_width = width == usize::from(self.displayed.area.width);
         let mut erase = Vec::new();
         for (y, line) in (edge.top()..edge.bottom()).zip(incoming.content.chunks_exact_mut(width)) {
             let mut end = line
@@ -210,7 +290,8 @@ impl Screen {
                     (last + usize::from(line[last].cell_width().max(1))).min(width)
                 });
             // On short tails, writing spaces costs less than a cursor move and EL.
-            if width - end >= 16 {
+            // Only erase to EOL when the scroll region reaches the screen's right edge.
+            if full_width && width - end >= 16 {
                 erase.push((edge.x + super::cell(end), y));
             } else {
                 end = width;
@@ -235,23 +316,66 @@ impl Screen {
         }
         reset_diff_options(&mut incoming);
 
-        let start = self.displayed.index_of(chat.x, chat.y);
-        let end = start + width * usize::from(chat.height);
-        let cells = &mut self.displayed.content[start..end];
-        let cached_links = &mut self.displayed_links[start..end];
-        if forward {
-            cells.rotate_left(rows * width);
-            cached_links.rotate_left(rows * width);
-        } else {
-            cells.rotate_right(rows * width);
-            cached_links.rotate_right(rows * width);
-        }
+        if full_width {
+            let start = self.displayed.index_of(chat.x, chat.y);
+            let end = start + width * usize::from(chat.height);
+            let cells = &mut self.displayed.content[start..end];
+            let cached_links = &mut self.displayed_links[start..end];
+            if forward {
+                cells.rotate_left(rows * width);
+                cached_links.rotate_left(rows * width);
+            } else {
+                cells.rotate_right(rows * width);
+                cached_links.rotate_right(rows * width);
+            }
 
-        let start = self.displayed.index_of(edge.x, edge.y);
-        let end = start + incoming.content.len();
-        self.displayed.content[start..end].swap_with_slice(&mut incoming.content);
-        self.displayed_links[start..end].swap_with_slice(&mut links);
+            let start = self.displayed.index_of(edge.x, edge.y);
+            let end = start + incoming.content.len();
+            self.displayed.content[start..end].swap_with_slice(&mut incoming.content);
+            self.displayed_links[start..end].swap_with_slice(&mut links);
+        } else {
+            self.shift_partial_rows(chat, edge, rows, &mut incoming, &mut links, forward);
+        }
         Ok(())
+    }
+
+    fn shift_partial_rows(
+        &mut self,
+        chat: Rect,
+        edge: Rect,
+        rows: usize,
+        incoming: &mut Buffer,
+        links: &mut [Option<Rc<str>>],
+        forward: bool,
+    ) {
+        let width = usize::from(chat.width);
+        let height = usize::from(chat.height);
+        if forward {
+            for offset in 0..height.saturating_sub(rows) {
+                let dst = self.displayed.index_of(chat.x, chat.y + super::cell(offset));
+                let src = self
+                    .displayed
+                    .index_of(chat.x, chat.y + super::cell(offset + rows));
+                swap_row_slice(&mut self.displayed.content, dst, src, width);
+                swap_row_slice(&mut self.displayed_links, dst, src, width);
+            }
+        } else {
+            for offset in (rows..height).rev() {
+                let src = self
+                    .displayed
+                    .index_of(chat.x, chat.y + super::cell(offset - rows));
+                let dst = self.displayed.index_of(chat.x, chat.y + super::cell(offset));
+                swap_row_slice(&mut self.displayed.content, src, dst, width);
+                swap_row_slice(&mut self.displayed_links, src, dst, width);
+            }
+        }
+        for offset in 0..rows {
+            let dst = self.displayed.index_of(edge.x, edge.y + super::cell(offset));
+            let src = offset * width;
+            self.displayed.content[dst..dst + width]
+                .swap_with_slice(&mut incoming.content[src..src + width]);
+            self.displayed_links[dst..dst + width].swap_with_slice(&mut links[src..src + width]);
+        }
     }
 }
 
@@ -281,6 +405,11 @@ fn mark_link_changes(buffer: &mut Buffer, before: &Links, after: &Links) {
             cell.set_diff_option(CellDiffOption::AlwaysUpdate);
         }
     }
+}
+
+fn swap_row_slice<T>(cells: &mut [T], first: usize, second: usize, width: usize) {
+    let (before, after) = cells.split_at_mut(second);
+    before[first..first + width].swap_with_slice(&mut after[..width]);
 }
 
 fn reset_diff_options(buffer: &mut Buffer) {

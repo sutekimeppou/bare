@@ -190,6 +190,28 @@ impl KittyInput {
             ) if total.signum() == delta.signum() && whole_clicks == incoming => {
                 *total = total.saturating_add(*delta);
             }
+            (
+                Some(InputEvent::Mouse {
+                    event:
+                        MouseEvent {
+                            kind: MouseEventKind::Moved,
+                            ..
+                        },
+                    ..
+                }),
+                InputEvent::Mouse {
+                    event:
+                        MouseEvent {
+                            kind: MouseEventKind::Moved,
+                            ..
+                        },
+                    ..
+                },
+            ) => {
+                if let Some(back) = self.events.back_mut() {
+                    *back = event;
+                }
+            }
             _ => self.events.push_back(event),
         }
     }
@@ -224,6 +246,7 @@ fn detailed_mouse(sequence: &[u8]) -> Option<InputEvent> {
         1 => MouseEventKind::Down(mouse_button(magnitude(fields.next()?)?)?),
         2 => MouseEventKind::Up(mouse_button(magnitude(fields.next()?)?)?),
         3 if buttons & 1 != 0 => MouseEventKind::Drag(MouseButton::Left),
+        3 => MouseEventKind::Moved,
         4 => {
             let _horizontal = fields.next()?;
             let delta = signed(fields.next()?)?;

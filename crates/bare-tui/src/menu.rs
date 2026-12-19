@@ -330,7 +330,7 @@ impl View {
             Some(Builtin::Tasks) => self.overlay = Some(Overlay::Tasks(0)),
             Some(Builtin::Session) => self.overlay = Some(Overlay::Session),
             Some(Builtin::Help) => self.overlay = Some(Overlay::Help),
-            Some(Builtin::Latest) => self.top = None,
+            Some(Builtin::Latest) => self.jump_latest(),
             _ if self.status.is_working() => {
                 self.steering.push(prompt);
             }

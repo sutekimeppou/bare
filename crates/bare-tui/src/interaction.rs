@@ -1,8 +1,8 @@
 use super::{
     Command, Composer, Context, DOUBLE_CLICK, DOUBLE_ESCAPE, Drag, Entry, Event, ImageSource,
     Instant, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Link, MouseButton, MouseEvent,
-    MouseEventKind, Path, Prompt, Range, Result, SmoothScroll, View, attachments, bail, clean,
-    copy_to_clipboard,
+    MouseEventKind, Path, Position, Prompt, Range, Result, ScrollbarGeometry, ScrollbarPress,
+    SmoothScroll, View, attachments, bail, clean, copy_to_clipboard,
 };
 impl View {
     pub(super) fn on_input(
@@ -33,6 +33,7 @@ impl View {
             }
             Event::FocusLost => {
                 self.selecting = false;
+                self.scrollbar.clear_interaction();
                 true
             }
             Event::Mouse(event) if self.overlay.is_none() && !self.switching_chat => {
@@ -147,7 +148,7 @@ impl View {
             (KeyCode::PageDown, _) => {
                 self.move_scroll(isize::try_from(self.page).unwrap_or(isize::MAX));
             }
-            (KeyCode::End, KeyModifiers::CONTROL) => self.top = None,
+            (KeyCode::End, KeyModifiers::CONTROL) => self.jump_latest(),
             (KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down, KeyModifiers::SHIFT) => {
             }
             (direction @ (KeyCode::Up | KeyCode::Down), KeyModifiers::NONE) => {
@@ -168,6 +169,46 @@ impl View {
         Ok(true)
     }
 
+    pub(super) fn scrollable(&self) -> bool {
+        self.max_scroll > 0
+            && self.chat.width >= 2
+            && self.chat.height > 0
+            && self.overlay.is_none()
+            && !self.switching_chat
+            && self.pending_rewind.is_none()
+    }
+
+    pub(super) fn scrollbar_visible(&self) -> bool {
+        self.scrollable() && self.scrollbar.is_visible()
+    }
+
+    pub(super) fn scrollbar_geometry_at(&self, scroll_top: usize) -> Option<ScrollbarGeometry> {
+        self.scrollable()
+            .then(|| ScrollbarGeometry::new(self.chat, scroll_top, self.max_scroll))
+            .flatten()
+    }
+
+    pub(super) fn scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
+        self.scrollbar_geometry_at(self.visible_top)
+    }
+
+    pub(super) fn scrollbar_hit(&self, pointer: Position) -> bool {
+        self.scrollbar_geometry()
+            .is_some_and(|geometry| geometry.contains(pointer))
+    }
+
+    pub(super) fn mark_scrollbar_activity(&mut self) {
+        self.scrollbar.mark_activity(self.scrollable());
+    }
+
+    pub(super) fn jump_latest(&mut self) {
+        let before = self.scroll_target();
+        self.top = None;
+        if self.scroll_target() != before {
+            self.mark_scrollbar_activity();
+        }
+    }
+
     pub(super) fn scroll_target(&self) -> usize {
         self.top.unwrap_or(self.max_scroll).min(self.max_scroll)
     }
@@ -177,7 +218,12 @@ impl View {
     }
 
     fn move_scroll(&mut self, amount: isize) {
-        self.set_scroll_target(self.scroll_target().saturating_add_signed(amount));
+        let before = self.scroll_target();
+        let next = before.saturating_add_signed(amount).min(self.max_scroll);
+        self.set_scroll_target(next);
+        if next != before {
+            self.mark_scrollbar_activity();
+        }
     }
 
     pub(super) fn selection_scroll_step(&self) -> Option<(usize, usize, usize)> {
@@ -232,12 +278,74 @@ impl View {
         }
     }
 
+    fn clear_chat_click(&mut self) {
+        self.drag = None;
+        self.selecting = false;
+        self.flash = None;
+        self.pressed_tool = None;
+        self.last_click = None;
+    }
+
+    fn mouse_scrollbar(&mut self, mouse: MouseEvent, smooth_scroll: &mut SmoothScroll) -> bool {
+        let pointer = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(geometry) = self.scrollbar_geometry() else {
+                    return false;
+                };
+                match self.scrollbar.press(pointer, geometry) {
+                    ScrollbarPress::Missed => false,
+                    ScrollbarPress::Thumb => {
+                        self.clear_chat_click();
+                        true
+                    }
+                    ScrollbarPress::Track(target) => {
+                        self.clear_chat_click();
+                        smooth_scroll.reset_motion();
+                        self.set_scroll_target(target);
+                        true
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.scrollbar.is_dragging() => {
+                if let Some(geometry) = self.scrollbar_geometry()
+                    && let Some(target) = self.scrollbar.drag_to(mouse.row, geometry)
+                {
+                    smooth_scroll.reset_motion();
+                    self.set_scroll_target(target);
+                }
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.scrollbar.is_dragging() => {
+                self.scrollbar.release(pointer, self.scrollbar_geometry());
+                true
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if self.scrollbar.is_dragging() =>
+            {
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn wheel_scroll(&mut self, amount: isize, pointer: Position) {
+        self.move_scroll(amount);
+        if !self.selecting {
+            let hovered = self.scrollbar_hit(pointer);
+            self.scrollbar.set_hovered(hovered, self.scrollable());
+        }
+    }
+
     pub(super) fn mouse(
         &mut self,
         mouse: MouseEvent,
         row_at_pointer: Option<usize>,
         smooth_scroll: &mut SmoothScroll,
     ) {
+        if self.mouse_scrollbar(mouse, smooth_scroll) {
+            return;
+        }
         let pointer = (mouse.column, mouse.row).into();
         let in_chat = self.pending_rewind.is_none() && self.chat.contains(pointer);
         let column = usize::from(mouse.column.saturating_sub(self.chat.x));
@@ -252,8 +360,8 @@ impl View {
             row = self.visible_top + 1;
         }
         match mouse.kind {
-            MouseEventKind::ScrollUp => self.move_scroll(-1),
-            MouseEventKind::ScrollDown => self.move_scroll(1),
+            MouseEventKind::ScrollUp => self.wheel_scroll(-1, pointer),
+            MouseEventKind::ScrollDown => self.wheel_scroll(1, pointer),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.drag = None;
                 self.selecting = false;
@@ -261,8 +369,12 @@ impl View {
                 self.pressed_tool = None;
                 if let Some(prompt) = header {
                     self.last_click = None;
+                    let before = self.scroll_target();
                     smooth_scroll.reset_motion();
                     self.set_scroll_target(prompt);
+                    if self.scroll_target() != before {
+                        self.mark_scrollbar_activity();
+                    }
                     return;
                 }
                 let words = self.last_click.take().is_some_and(|(time, point)| {
